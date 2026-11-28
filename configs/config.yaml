@@ -7,6 +7,10 @@ defaults:
   - extraction: pep725_agera5
   - _self_
 
+# Tukey IQR DOY outlier filter: keep [Q25 - k*IQR, Q75 + k*IQR]
+# (Q25/Q75 fit strictly on training/CV years). Set to `null` on CLI to disable.
+doy_outlier_iqr_multiplier: 1.5
+
 seed: 42
 data_root: ${oc.env:DATA_ROOT,modeling_data}
 raw_data_root: ${oc.env:RAW_DATA_ROOT,data}

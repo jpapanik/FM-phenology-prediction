@@ -30,6 +30,12 @@ def _build_alignment_refs(cfg: DictConfig, study_dir: Path) -> Optional[List[Tup
         return None
     return [(study_dir / r["file"], str(r["prefix"])) for r in raw_refs]
 
+def _get_doy_filter_ref_years(cfg: DictConfig) -> Optional[List[int]]:
+    if cfg.cv.name == "temporal_6_1_2":
+        return list(cfg.cv.train_years) + list(cfg.cv.val_years)
+    if cfg.cv.get("cv_years") and cfg.cv.get("test_years"):
+        return list(cfg.cv.cv_years)
+    return None
 
 @hydra.main(version_base=None, config_path="../configs", config_name="config")
 def main(cfg: DictConfig) -> None:
@@ -43,12 +49,20 @@ def main(cfg: DictConfig) -> None:
     alignment_refs = _build_alignment_refs(cfg, study_dir)
     strict_alignment = bool(cfg.get("strict_alignment", True))
 
+    raw_iqr_mult = cfg.get("doy_outlier_iqr_multiplier", None)
+    doy_iqr_multiplier = float(raw_iqr_mult) if raw_iqr_mult is not None else None
+    doy_iqr_ref_years = _get_doy_filter_ref_years(cfg)
+
     df, channels = load_phenology_dataset(
         csv_path,
-        embedding_prefix=cfg.embedding.prefix,
+        embedding_prefix=None,  # keep `cfg.embedding.prefix` in src/run_fm_fusion.py
         alignment_refs=alignment_refs,
         strict_alignment=strict_alignment,
+        doy_iqr_multiplier=doy_iqr_multiplier,
+        doy_iqr_ref_years=doy_iqr_ref_years,
     )
+
+
     emb_cols = channels["embedding"]
     emb_upper = cfg.embedding.prefix.upper()
     feat_mode = cfg.features.name

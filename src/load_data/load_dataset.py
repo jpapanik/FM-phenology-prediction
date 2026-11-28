@@ -45,11 +45,67 @@ def _load_valid_embedding_keys(
     }).drop_duplicates()
 
 
+def filter_doy_iqr_outliers(
+    df: pd.DataFrame,
+    iqr_multiplier: Optional[float] = 1.5,
+    ref_years: Optional[Sequence[int]] = None,
+    target_col: str = "DOY",
+) -> pd.DataFrame:
+    """Drop rows outside Tukey's fence [Q25 - k*IQR, Q75 + k*IQR] (fit on ref_years if given)."""
+    if iqr_multiplier is None or iqr_multiplier <= 0:
+        return df
+
+    if ref_years is not None:
+        ref_year_set = sorted({int(y) for y in ref_years})
+        ref_mask = df["Year"].astype(int).isin(ref_year_set)
+        if not ref_mask.any():
+            raise ValueError(
+                f"No rows match doy_iqr_ref_years={ref_year_set} for IQR outlier filtering."
+            )
+        ref_doy = df.loc[ref_mask, target_col].to_numpy(dtype=float)
+        scope = f"ref years {ref_year_set[0]}-{ref_year_set[-1]}"
+    else:
+        ref_doy = df[target_col].to_numpy(dtype=float)
+        scope = "all years"
+
+    q25, q75 = np.percentile(ref_doy, [25.0, 75.0])
+    iqr = float(q75 - q25)
+    if iqr <= 0.0:
+        return df
+
+    lower = float(q25 - iqr_multiplier * iqr)
+    upper = float(q75 + iqr_multiplier * iqr)
+    doy_vals = df[target_col].to_numpy(dtype=float)
+    keep_mask = (doy_vals >= lower) & (doy_vals <= upper)
+    n_dropped = int((~keep_mask).sum())
+
+    if n_dropped > 0:
+        dropped_counts = (
+            df.loc[~keep_mask].groupby("Year")[target_col].count().to_dict()
+        )
+        print(
+            f"[Dataset] Tukey DOY filter ({iqr_multiplier:g}*IQR from Q25/Q75, "
+            f"Q25={q25:.1f}, Q75={q75:.1f}, IQR={iqr:.1f}, bounds=[{lower:.1f}, {upper:.1f}], "
+            f"fit on {scope}): dropped {n_dropped}/{len(df)} rows "
+            f"({100.0 * n_dropped / len(df):.2f}%) | by year: {dropped_counts}",
+            flush=True,
+        )
+    else:
+        print(
+            f"[Dataset] Tukey DOY filter (bounds=[{lower:.1f}, {upper:.1f}], fit on {scope}): "
+            f"0 rows dropped",
+            flush=True,
+        )
+
+    return df.loc[keep_mask].copy()
+
 def load_phenology_dataset(
     csv_path: Path,
     embedding_prefix: Optional[str] = None,
     alignment_refs: Optional[Sequence[Tuple[Path, str]]] = None,
     strict_alignment: bool = True,
+    doy_iqr_multiplier: Optional[float] = None,
+    doy_iqr_ref_years: Optional[Sequence[int]] = None,
 ) -> Tuple[pd.DataFrame, Dict[str, List[str]]]:
     """
     Load curated phenology CSV, enforce finite values, optionally intersect with
@@ -98,6 +154,18 @@ def load_phenology_dataset(
     df_clean = df_raw.dropna(subset=required_cols).copy()
     finite_mask = np.isfinite(df_clean[required_cols].to_numpy(dtype=float)).all(axis=1)
     df_clean = df_clean.loc[finite_mask].copy()
+
+    # Call iqr filtering 
+    if doy_iqr_multiplier is not None:
+        df_clean = filter_doy_iqr_outliers(
+            df_clean,
+            iqr_multiplier=float(doy_iqr_multiplier),
+            ref_years=doy_iqr_ref_years,
+        )
+
+    df_clean = df_clean.sort_values(
+        ["Year", "DOY", "Latitude", "Longitude"]
+    ).reset_index(drop=True)
 
     # Intersect with all configured reference FM CSVs so every model shares identical rows
     if alignment_refs:
