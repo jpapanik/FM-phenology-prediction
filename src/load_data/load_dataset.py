@@ -155,14 +155,6 @@ def load_phenology_dataset(
     finite_mask = np.isfinite(df_clean[required_cols].to_numpy(dtype=float)).all(axis=1)
     df_clean = df_clean.loc[finite_mask].copy()
 
-    # Call iqr filtering 
-    if doy_iqr_multiplier is not None:
-        df_clean = filter_doy_iqr_outliers(
-            df_clean,
-            iqr_multiplier=float(doy_iqr_multiplier),
-            ref_years=doy_iqr_ref_years,
-        )
-
     df_clean = df_clean.sort_values(
         ["Year", "DOY", "Latitude", "Longitude"]
     ).reset_index(drop=True)
@@ -209,6 +201,14 @@ def load_phenology_dataset(
             f"[Dataset] Shared-sample alignment complete for {csv_path.name}: "
             f"{n_start} -> {len(df_clean)} rows",
             flush=True,
+        )
+
+    # Call iqr filtering 
+    if doy_iqr_multiplier is not None:
+        df_clean = filter_doy_iqr_outliers(
+            df_clean,
+            iqr_multiplier=float(doy_iqr_multiplier),
+            ref_years=doy_iqr_ref_years,
         )
 
     df_clean = df_clean.sort_values(

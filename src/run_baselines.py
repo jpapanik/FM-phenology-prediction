@@ -44,7 +44,7 @@ def main(cfg: DictConfig) -> None:
 
     df, channels = load_phenology_dataset(
         csv_path,
-        embedding_prefix=None,  # keep `cfg.embedding.prefix` in src/run_fm_fusion.py
+        embedding_prefix=None,
         alignment_refs=alignment_refs,
         strict_alignment=strict_alignment,
         doy_iqr_multiplier=doy_iqr_multiplier,
