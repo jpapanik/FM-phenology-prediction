@@ -1,0 +1,4 @@
+name: nested_loyocv
+inner_cv: logo   # "group_kfold" (4-fold by Year, ~3x faster) or "logo" (full 8-fold inner LOYOCV)
+inner_n_splits: 4
+inner_n_iter: 15

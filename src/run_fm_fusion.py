@@ -18,9 +18,9 @@ from src.features.timeseries_curves import extract_catch22_and_dl_features
 from src.load_data.load_dataset import build_fm_feature_sets, load_phenology_dataset
 from src.models.tuners import (
     run_loyocv_experiment,
+    run_nested_loyocv_experiment,
     run_pca_fm_loyocv_experiment,
-    run_pca_fm_temporal_6_1_2_experiment,
-    run_temporal_6_1_2_experiment,
+    run_pca_fm_nested_loyocv_experiment,
 )
 
 
@@ -31,8 +31,8 @@ def _build_alignment_refs(cfg: DictConfig, study_dir: Path) -> Optional[List[Tup
     return [(study_dir / r["file"], str(r["prefix"])) for r in raw_refs]
 
 def _get_doy_filter_ref_years(cfg: DictConfig) -> Optional[List[int]]:
-    if cfg.cv.name == "temporal_6_1_2":
-        return list(cfg.cv.train_years) + list(cfg.cv.val_years)
+    if cfg.cv.name == "nested_loyocv":
+        return None
     if cfg.cv.get("cv_years") and cfg.cv.get("test_years"):
         return list(cfg.cv.cv_years)
     return None
@@ -91,17 +91,16 @@ def main(cfg: DictConfig) -> None:
             "M5": f"M5: {emb_upper} + NDVI",
             "M6": f"M6: {emb_upper} + ALL",
         }
-        if cfg.cv.name == "temporal_6_1_2":
-            preds_dict, actual_doy, test_years = run_pca_fm_temporal_6_1_2_experiment(
+        if cfg.cv.name == "nested_loyocv":
+            preds_dict, actual_doy, test_years = run_pca_fm_nested_loyocv_experiment(
                 df=df_eval,
                 embedding_cols=emb_cols,
                 extra_feature_sets=extra_sets,
                 model_name=cfg.model.name,
-                train_years=list(cfg.cv.train_years),
-                val_years=list(cfg.cv.val_years),
-                test_years=cfg_test_years,
                 n_pca_components=cfg.features.n_pca_components,
-                n_iter=cfg.model.n_iter,
+                n_iter=int(cfg.cv.get("inner_n_iter", cfg.model.n_iter)),
+                inner_cv=str(cfg.cv.get("inner_cv", "group_kfold")),
+                inner_n_splits=int(cfg.cv.get("inner_n_splits", 4)),
                 seed=cfg.seed,
                 n_jobs=n_jobs,
             )
@@ -182,15 +181,14 @@ def main(cfg: DictConfig) -> None:
         else:
             raise ValueError(f"Unsupported features.name='{feat_mode}' for run_fm_fusion.py")
 
-        if cfg.cv.name == "temporal_6_1_2":
-            preds_dict, actual_doy, test_years = run_temporal_6_1_2_experiment(
+        if cfg.cv.name == "nested_loyocv":
+            preds_dict, actual_doy, test_years = run_nested_loyocv_experiment(
                 df=df_eval,
                 feature_sets=feature_sets,
                 model_name=cfg.model.name,
-                train_years=list(cfg.cv.train_years),
-                val_years=list(cfg.cv.val_years),
-                test_years=cfg_test_years,
-                n_iter=cfg.model.n_iter,
+                n_iter=int(cfg.cv.get("inner_n_iter", cfg.model.n_iter)),
+                inner_cv=str(cfg.cv.get("inner_cv", "group_kfold")),
+                inner_n_splits=int(cfg.cv.get("inner_n_splits", 4)),
                 seed=cfg.seed,
                 n_jobs=n_jobs,
             )
@@ -206,11 +204,8 @@ def main(cfg: DictConfig) -> None:
                 n_jobs=n_jobs,
             )
 
-    if cfg.cv.name == "temporal_6_1_2":
-        ref_years = list(cfg.cv.train_years) + list(cfg.cv.val_years)
-        station_climatology = compute_station_climatology(
-            df_eval.loc[df_eval["Year"].astype(int).isin(ref_years)]
-        )
+    if cfg.cv.name == "nested_loyocv":
+        station_climatology = None
     elif cfg_cv_years is not None and cfg_test_years is not None:
         station_climatology = compute_station_climatology(
             df_eval.loc[df_eval["Year"].astype(int).isin(cfg_cv_years)]

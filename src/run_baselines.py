@@ -16,7 +16,7 @@ from src.features.manual_timesat_variables import extract_manual_timesat_feature
 from src.features.reduction import extract_domain_reduced_features
 from src.features.timeseries_curves import extract_catch22_and_dl_features
 from src.load_data.load_dataset import build_baseline_feature_sets, load_phenology_dataset
-from src.models.tuners import run_loyocv_experiment, run_temporal_6_1_2_experiment
+from src.models.tuners import run_loyocv_experiment, run_nested_loyocv_experiment
 
 
 def _build_alignment_refs(cfg: DictConfig, study_dir: Path) -> Optional[List[Tuple[Path, str]]]:
@@ -26,8 +26,8 @@ def _build_alignment_refs(cfg: DictConfig, study_dir: Path) -> Optional[List[Tup
     return [(study_dir / r["file"], str(r["prefix"])) for r in raw_refs]
 
 def _get_doy_filter_ref_years(cfg: DictConfig) -> Optional[List[int]]:
-    if cfg.cv.name == "temporal_6_1_2":
-        return list(cfg.cv.train_years) + list(cfg.cv.val_years)
+    if cfg.cv.name == "nested_loyocv":
+        return None
     if cfg.cv.get("cv_years") and cfg.cv.get("test_years"):
         return list(cfg.cv.cv_years)
     return None
@@ -106,24 +106,18 @@ def main(cfg: DictConfig) -> None:
     cfg_test_years = list(cfg.cv.test_years) if cfg.cv.get("test_years") else None
     n_jobs = int(cfg.model.get("n_jobs", -1))
 
-    if cfg.cv.name == "temporal_6_1_2":
-        train_years = list(cfg.cv.train_years)
-        val_years = list(cfg.cv.val_years)
-        preds_dict, actual_doy, test_years = run_temporal_6_1_2_experiment(
+    if cfg.cv.name == "nested_loyocv":
+        preds_dict, actual_doy, test_years = run_nested_loyocv_experiment(
             df=df_model,
             feature_sets=feature_sets,
             model_name=cfg.model.name,
-            train_years=train_years,
-            val_years=val_years,
-            test_years=cfg_test_years,
-            n_iter=cfg.model.n_iter,
+            n_iter=int(cfg.cv.get("inner_n_iter", cfg.model.n_iter)),
+            inner_cv=str(cfg.cv.get("inner_cv", "group_kfold")),
+            inner_n_splits=int(cfg.cv.get("inner_n_splits", 4)),
             seed=cfg.seed,
             n_jobs=n_jobs,
         )
-        ref_years = train_years + val_years
-        station_climatology = compute_station_climatology(
-            df_model.loc[df_model["Year"].astype(int).isin(ref_years)]
-        )
+        station_climatology = None
     else:
         preds_dict, actual_doy, test_years = run_loyocv_experiment(
             df=df_model,

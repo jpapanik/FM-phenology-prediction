@@ -10,7 +10,7 @@ from sklearn.decomposition import PCA
 from sklearn.ensemble import RandomForestRegressor
 from sklearn.impute import SimpleImputer
 from sklearn.metrics import mean_absolute_error
-from sklearn.model_selection import LeaveOneGroupOut, ParameterSampler, RandomizedSearchCV
+from sklearn.model_selection import GroupKFold, LeaveOneGroupOut, RandomizedSearchCV
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 
@@ -358,187 +358,178 @@ def run_pca_fm_loyocv_experiment(
 
     return predictions, y_all.copy(), years_all.copy()
 
+def _build_inner_cv(inner_cv: str, inner_n_splits: int, n_train_years: int) -> Any:
+    """Return inner group CV splitter for nested LOYOCV."""
+    if inner_cv == "logo":
+        return LeaveOneGroupOut()
+    if inner_cv == "group_kfold":
+        return GroupKFold(n_splits=max(2, min(inner_n_splits, n_train_years)))
+    raise ValueError(f"Unsupported inner_cv='{inner_cv}'. Expected 'group_kfold' or 'logo'.")
 
-def run_temporal_6_1_2_experiment(
+
+def run_nested_loyocv_experiment(
     df: pd.DataFrame,
     feature_sets: Dict[str, List[str]],
     model_name: str,
-    train_years: List[int],
-    val_years: List[int],
-    test_years: List[int],
-    n_iter: int = 25,
+    n_iter: int = 15,
+    inner_cv: str = "logo",
+    inner_n_splits: int = 4,
     seed: int = 42,
     n_jobs: int = -1,
 ) -> Tuple[Dict[str, np.ndarray], np.ndarray, np.ndarray]:
-    """Chronological split: fit on 6 train years, select on 1 val year, evaluate on 2 test years."""
+    """
+    Leak-free Nested Leave-One-Year-Out Cross-Validation across all available years.
+
+    Outer loop holds out each year `yr` completely untouched.
+    Inner loop fits imputation + hyperparameter search strictly on `Year != yr`.
+    """
     total_sets = len(feature_sets)
     years_all = df["Year"].astype(int).values
     y_all = df["DOY"].to_numpy(dtype=float)
-
-    tr_mask = np.isin(years_all, train_years)
-    val_mask = np.isin(years_all, val_years)
-    tr_val_mask = np.isin(years_all, list(train_years) + list(val_years))
-    te_mask = np.isin(years_all, test_years)
-
-    if not (tr_mask.any() and val_mask.any() and te_mask.any()):
-        raise ValueError(
-            f"Empty split for train={train_years}, val={val_years}, test={test_years} "
-            f"in available years {sorted(np.unique(years_all))}."
-        )
+    unique_years = sorted(np.unique(years_all))
+    if len(unique_years) < 3:
+        raise ValueError(f"Nested LOYOCV requires >= 3 unique years, found {unique_years}.")
 
     predictions: Dict[str, np.ndarray] = {}
-    actual_test_doy = y_all[te_mask]
-    out_test_years = years_all[te_mask]
 
     for idx, (model_key, feat_cols) in enumerate(feature_sets.items(), start=1):
         t0 = time.perf_counter()
+        X_all = df[feat_cols]
+        oof_preds = np.empty(len(df), dtype=float)
+
         print(
             f"[{idx}/{total_sets}] {model_key} ({len(feat_cols)} features) | "
-            f"Temporal 6/1/2 tuning...",
+            f"Nested LOYOCV ({len(unique_years)} outer yrs, inner={inner_cv}, n_iter={n_iter})...",
             flush=True,
         )
 
-        # Leak-free median imputation fit strictly on train (for val) and train+val (for test)
-        imp_tr = SimpleImputer(strategy="median", keep_empty_features=True)
-        X_tr = imp_tr.fit_transform(df.loc[tr_mask, feat_cols])
-        X_val = imp_tr.transform(df.loc[val_mask, feat_cols])
-        y_tr, y_val = y_all[tr_mask], y_all[val_mask]
+        for yr in unique_years:
+            tr_mask = years_all != yr
+            te_mask = years_all == yr
+            inner_splitter = _build_inner_cv(inner_cv, inner_n_splits, len(unique_years) - 1)
 
-        base_est, param_dist = get_estimator_and_search_space(
-            model_name, len(feat_cols), seed=seed, estimator_n_jobs=n_jobs
-        )
-        sampled_params = list(ParameterSampler(param_dist, n_iter=n_iter, random_state=seed))
+            base_est, param_dist = get_estimator_and_search_space(
+                model_name,
+                len(feat_cols),
+                seed=seed,
+                use_pipeline_prefix=True,
+                estimator_n_jobs=1,
+            )
+            pipe = Pipeline([
+                ("imputer", SimpleImputer(strategy="median", keep_empty_features=True)),
+                ("model", base_est),
+            ])
+            search = RandomizedSearchCV(
+                estimator=pipe,
+                param_distributions=param_dist,
+                n_iter=n_iter,
+                scoring="neg_mean_absolute_error",
+                cv=inner_splitter,
+                random_state=seed,
+                n_jobs=n_jobs,
+                refit=True,
+                verbose=0,
+            )
+            search.fit(X_all.loc[tr_mask], y_all[tr_mask], groups=years_all[tr_mask])
+            fold_preds = search.best_estimator_.predict(X_all.loc[te_mask])
+            oof_preds[te_mask] = fold_preds
 
-        best_val_mae = np.inf
-        best_params: Dict[str, Any] = {}
-        for params in sampled_params:
-            est = clone(base_est).set_params(**params)
-            est.fit(X_tr, y_tr)
-            val_mae = float(mean_absolute_error(y_val, est.predict(X_val)))
-            if val_mae < best_val_mae:
-                best_val_mae = val_mae
-                best_params = params
+            fold_mae = float(mean_absolute_error(y_all[te_mask], fold_preds))
+            print(
+                f"    Outer {yr} (N={int(te_mask.sum()):3d}) | "
+                f"Inner CV MAE: {-search.best_score_:5.2f} d | Outer Test MAE: {fold_mae:5.2f} d",
+                flush=True,
+            )
 
-        imp_tr_val = SimpleImputer(strategy="median", keep_empty_features=True)
-        X_tr_val = imp_tr_val.fit_transform(df.loc[tr_val_mask, feat_cols])
-        X_te = imp_tr_val.transform(df.loc[te_mask, feat_cols])
-        y_tr_val = y_all[tr_val_mask]
-
-        final_est = clone(base_est).set_params(**best_params)
-        final_est.fit(X_tr_val, y_tr_val)
-        preds = final_est.predict(X_te)
-        predictions[model_key] = preds
-
-        test_mae = float(mean_absolute_error(actual_test_doy, preds))
+        predictions[model_key] = oof_preds
+        oof_mae = float(mean_absolute_error(y_all, oof_preds))
         print(
             f"  [{idx}/{total_sets}] {model_key} finished in {time.perf_counter() - t0:.1f}s | "
-            f"Val MAE: {best_val_mae:.2f} d | Test MAE: {test_mae:.2f} d",
+            f"Pooled Nested OOF MAE: {oof_mae:.2f} d",
             flush=True,
         )
 
-    return predictions, actual_test_doy, out_test_years
+    return predictions, y_all.copy(), years_all.copy()
 
 
-def run_pca_fm_temporal_6_1_2_experiment(
+def run_pca_fm_nested_loyocv_experiment(
     df: pd.DataFrame,
     embedding_cols: List[str],
     extra_feature_sets: Dict[str, List[str]],
     model_name: str,
-    train_years: List[int],
-    val_years: List[int],
-    test_years: List[int],
     n_pca_components: int = 24,
-    n_iter: int = 25,
+    n_iter: int = 15,
+    inner_cv: str = "group_kfold",
+    inner_n_splits: int = 4,
     seed: int = 42,
     n_jobs: int = -1,
 ) -> Tuple[Dict[str, np.ndarray], np.ndarray, np.ndarray]:
-    """Chronological 6/1/2 split with leak-free PCA and per-subset hyperparameter tuning."""
+    """
+    Leak-free Nested LOYOCV with StandardScaler + PCA fit strictly inside each fold.
+    """
+    total_sets = len(extra_feature_sets)
     years_all = df["Year"].astype(int).values
     y_all = df["DOY"].to_numpy(dtype=float)
-
-    tr_mask = np.isin(years_all, train_years)
-    val_mask = np.isin(years_all, val_years)
-    tr_val_mask = np.isin(years_all, list(train_years) + list(val_years))
-    te_mask = np.isin(years_all, test_years)
-
-    if not (tr_mask.any() and val_mask.any() and te_mask.any()):
-        raise ValueError(
-            f"Empty split for train={train_years}, val={val_years}, test={test_years} "
-            f"in available years {sorted(np.unique(years_all))}."
-        )
-
-    # 1. Fit imputer + scaler + PCA strictly on train_years (for validation tuning)
-    emb_pipe_tr = Pipeline([
-        ("imputer", SimpleImputer(strategy="median", keep_empty_features=True)),
-        ("scaler", StandardScaler()),
-        ("pca", PCA(n_components=n_pca_components, random_state=seed)),
-    ])
-    emb_tr_pca = emb_pipe_tr.fit_transform(df.loc[tr_mask, embedding_cols])
-    emb_val_pca = emb_pipe_tr.transform(df.loc[val_mask, embedding_cols])
-
-    # 2. Fit imputer + scaler + PCA strictly on train + val years (for final test evaluation)
-    emb_pipe_tr_val = Pipeline([
-        ("imputer", SimpleImputer(strategy="median", keep_empty_features=True)),
-        ("scaler", StandardScaler()),
-        ("pca", PCA(n_components=n_pca_components, random_state=seed)),
-    ])
-    emb_tr_val_pca = emb_pipe_tr_val.fit_transform(df.loc[tr_val_mask, embedding_cols])
-    emb_te_pca = emb_pipe_tr_val.transform(df.loc[te_mask, embedding_cols])
-
-    y_tr, y_val = y_all[tr_mask], y_all[val_mask]
-    y_tr_val = y_all[tr_val_mask]
-    actual_test_doy = y_all[te_mask]
-    out_test_years = years_all[te_mask]
+    unique_years = sorted(np.unique(years_all))
+    if len(unique_years) < 3:
+        raise ValueError(f"Nested LOYOCV requires >= 3 unique years, found {unique_years}.")
 
     predictions: Dict[str, np.ndarray] = {}
-    total_sets = len(extra_feature_sets)
 
     for idx, (model_key, extra_cols) in enumerate(extra_feature_sets.items(), start=1):
         t0 = time.perf_counter()
-        if extra_cols:
-            imp_tr = SimpleImputer(strategy="median", keep_empty_features=True)
-            extra_tr = imp_tr.fit_transform(df.loc[tr_mask, extra_cols])
-            extra_val = imp_tr.transform(df.loc[val_mask, extra_cols])
-            X_tr = np.hstack([emb_tr_pca, extra_tr])
-            X_val = np.hstack([emb_val_pca, extra_val])
+        all_cols = embedding_cols + extra_cols
+        n_effective_feats = n_pca_components + len(extra_cols)
+        oof_preds = np.empty(len(df), dtype=float)
 
-            imp_tr_val = SimpleImputer(strategy="median", keep_empty_features=True)
-            extra_tr_val = imp_tr_val.fit_transform(df.loc[tr_val_mask, extra_cols])
-            extra_te = imp_tr_val.transform(df.loc[te_mask, extra_cols])
-            X_tr_val = np.hstack([emb_tr_val_pca, extra_tr_val])
-            X_te = np.hstack([emb_te_pca, extra_te])
-            n_total_feats = n_pca_components + len(extra_cols)
-        else:
-            X_tr, X_val = emb_tr_pca, emb_val_pca
-            X_tr_val, X_te = emb_tr_val_pca, emb_te_pca
-            n_total_feats = n_pca_components
-
-        base_est, param_dist = get_estimator_and_search_space(
-            model_name, n_total_feats, seed=seed, estimator_n_jobs=n_jobs
-        )
-        sampled_params = list(ParameterSampler(param_dist, n_iter=n_iter, random_state=seed))
-
-        best_val_mae = np.inf
-        best_params: Dict[str, Any] = {}
-        for params in sampled_params:
-            est = clone(base_est).set_params(**params)
-            est.fit(X_tr, y_tr)
-            val_mae = float(mean_absolute_error(y_val, est.predict(X_val)))
-            if val_mae < best_val_mae:
-                best_val_mae = val_mae
-                best_params = params
-
-        final_est = clone(base_est).set_params(**best_params)
-        final_est.fit(X_tr_val, y_tr_val)
-        preds = final_est.predict(X_te)
-        predictions[model_key] = preds
-
-        test_mae = float(mean_absolute_error(actual_test_doy, preds))
         print(
-            f"  [PCA-6/1/2] [{idx}/{total_sets}] {model_key} finished in "
-            f"{time.perf_counter() - t0:.1f}s | Val MAE: {best_val_mae:.2f} d | "
-            f"Test MAE: {test_mae:.2f} d",
+            f"  [PCA-Nested] [{idx}/{total_sets}] {model_key} "
+            f"({n_pca_components} PCs + {len(extra_cols)} extra = {n_effective_feats} features)...",
             flush=True,
         )
 
-    return predictions, actual_test_doy, out_test_years
+        for yr in unique_years:
+            tr_mask = years_all != yr
+            te_mask = years_all == yr
+            inner_splitter = _build_inner_cv(inner_cv, inner_n_splits, len(unique_years) - 1)
+
+            prep = _build_pca_preprocessor(embedding_cols, extra_cols, n_pca_components, seed)
+            base_est, param_dist = get_estimator_and_search_space(
+                model_name,
+                n_effective_feats,
+                seed=seed,
+                use_pipeline_prefix=True,
+                estimator_n_jobs=1,
+            )
+            pipe = Pipeline([("prep", prep), ("model", base_est)])
+            search = RandomizedSearchCV(
+                estimator=pipe,
+                param_distributions=param_dist,
+                n_iter=n_iter,
+                scoring="neg_mean_absolute_error",
+                cv=inner_splitter,
+                random_state=seed,
+                n_jobs=n_jobs,
+                refit=True,
+                verbose=0,
+            )
+            search.fit(df.loc[tr_mask, all_cols], y_all[tr_mask], groups=years_all[tr_mask])
+            fold_preds = search.best_estimator_.predict(df.loc[te_mask, all_cols])
+            oof_preds[te_mask] = fold_preds
+
+            fold_mae = float(mean_absolute_error(y_all[te_mask], fold_preds))
+            print(
+                f"    Outer {yr} (N={int(te_mask.sum()):3d}) | "
+                f"Inner CV MAE: {-search.best_score_:5.2f} d | Outer Test MAE: {fold_mae:5.2f} d",
+                flush=True,
+            )
+
+        predictions[model_key] = oof_preds
+        oof_mae = float(mean_absolute_error(y_all, oof_preds))
+        print(
+            f"  [PCA-Nested] [{idx}/{total_sets}] {model_key} finished in {time.perf_counter() - t0:.1f}s | "
+            f"Pooled Nested OOF MAE: {oof_mae:.2f} d",
+            flush=True,
+        )
+
+    return predictions, y_all.copy(), years_all.copy()
