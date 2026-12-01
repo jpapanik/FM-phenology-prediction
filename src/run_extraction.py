@@ -37,7 +37,7 @@ def main(argv: Optional[List[str]] = None) -> None:
     parser.add_argument("--target-bbch", type=float, default=51.0)
     parser.add_argument("--start-date", type=str, default="2017-01-01")
     parser.add_argument("--end-date", type=str, default="2025-12-31")
-    parser.add_argument("--raw-data-dir", type=Path, default=Path("data"))
+    parser.add_argument("--raw-data-dir", type=Path, default=Path("modeling_data"))
     parser.add_argument("--gee-project", type=str, default="thesis-phenology")
     parser.add_argument("--skip-cds-download", action="store_true")
     args = parser.parse_args(argv)

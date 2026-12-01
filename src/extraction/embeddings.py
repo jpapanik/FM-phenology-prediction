@@ -1,11 +1,15 @@
 """Foundation model embedding extractors: PRESTO, TESSERA, AlphaEarth, and OlmoEarth v1.3."""
 
 from pathlib import Path
+import time
 from typing import List, Optional, Sequence
 
 import numpy as np
 import pandas as pd
 
+def _log(msg: str) -> None:
+    """Print a timestamped progress message and flush immediately for live logs."""
+    print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
 
 def dequantize_olmo(q: np.ndarray) -> np.ndarray:
     """Dequantize int8 OlmoEarth Zarr embeddings (-128 -> NaN, quadratic signed scaling)."""
@@ -53,12 +57,17 @@ def extract_presto_raw_inputs(
     """Extract 12-month x 15-channel (SCL-masked S2 SR + S1 GRD + ERA5 monthly + NASADEM) GEE inputs."""
     import ee
 
+    t_total = time.perf_counter()
     _init_ee(gee_project)
 
     df_target = pd.read_csv(modeling_csv_path, sep=";")
     df_target["Year"] = df_target["Year"].astype(int)
     available_years = [y for y in sorted(df_target["Year"].unique()) if y >= min_year]
-    print(f"Extracting PRESTO raw inputs for years: {available_years}")
+    n_total = int((df_target["Year"] >= min_year).sum())
+    _log(
+        f"[PRESTO-GEE] Starting raw input extraction | {n_total} rows | "
+        f"years: {available_years} | batch_size={gee_batch_size}"
+    )
 
     s2_bands = ["B2", "B3", "B4", "B8", "B5", "B6", "B7", "B8A", "B11", "B12"]
     s1_bands = ["VV", "VH"]
@@ -100,10 +109,11 @@ def extract_presto_raw_inputs(
         return s2.addBands(s1).addBands(era5).addBands(dem.rename("elevation"))
 
     all_year_inputs: List[pd.DataFrame] = []
-    for year in available_years:
+    for y_idx, year in enumerate(available_years, start=1):
         df_year = df_target[df_target["Year"] == year].copy()
         if df_year.empty:
             continue
+        t_yr = time.perf_counter()
         print(f"\nGathering monthly satellite rasters for {year}...")
         monthly_bands = []
         band_names: List[str] = []
@@ -122,20 +132,34 @@ def extract_presto_raw_inputs(
         pts_fc = ee.FeatureCollection(features)
         feature_list = pts_fc.toList(pts_fc.size())
         num_batches = int(np.ceil(len(features) / gee_batch_size))
+        _log(
+            f"[PRESTO-GEE] Year {year} ({y_idx}/{len(available_years)}) | "
+            f"{len(features)} pts in {num_batches} batch(es)..."
+        )
 
         sampled_records = []
         for b in range(num_batches):
+            t_b = time.pref_counter()
             sub_fc = ee.FeatureCollection(feature_list.slice(b * gee_batch_size, (b + 1) * gee_batch_size))
             sampled = year_stack.reduceRegions(collection=sub_fc, reducer=ee.Reducer.first(), scale=10)
             for feat in sampled.getInfo()["features"]:
                 sampled_records.append(feat["properties"])
+            _log(
+                f"  -> {year} batch {b + 1}/{num_batches} "
+                f"({len(sampled_records)}/{len(features)} pts) in {time.perf_counter() - t_b:.1f}s"
+            )
 
         df_sampled = pd.DataFrame(sampled_records).set_index("row_id")
         all_year_inputs.append(df_year.join(df_sampled))
+        _log(f"[PRESTO-GEE] Finished {year} in {time.perf_counter() - t_yr:.1f}s")
 
     df_raw_satellite_inputs = pd.concat(all_year_inputs, axis=0)
     raw_input_path = study_folder / "presto_raw_inputs_temp.parquet"
     df_raw_satellite_inputs.to_parquet(raw_input_path)
+    _log(
+        f"[PRESTO-GEE] Saved {len(df_raw_satellite_inputs)} rows to {raw_input_path.name} "
+        f"in {time.perf_counter() - t_total:.1f}s"
+    )
     return raw_input_path
 
 
@@ -152,6 +176,7 @@ def extract_presto_embeddings(
     from presto.dataops.pipelines.s1_s2_era5_srtm import NORMED_BANDS
     import torch
 
+    t_total = time.perf_counter()
     parquet_path = raw_input_path or (study_folder / "presto_raw_inputs_temp.parquet")
     if not parquet_path.exists():
         if modeling_csv_path is None:
@@ -162,6 +187,8 @@ def extract_presto_embeddings(
             gee_project=gee_project,
             gee_batch_size=gee_batch_size,
         )
+    else:
+        _log(f"[PRESTO] Using cached raw inputs: {parquet_path.name}")
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     import urllib.request
@@ -169,16 +196,19 @@ def extract_presto_embeddings(
     # Downlaod weights 
     default_weights = Path(presto.__file__).resolve().parent.parent / "data" / "default_model.pt"
     if not default_weights.exists():
+        _log("[PRESTO] Downloading default_model.pt weights...")
         default_weights.parent.mkdir(parents=True, exist_ok=True)
         urllib.request.urlretrieve(
             "https://raw.githubusercontent.com/nasaharvest/presto/main/data/default_model.pt",
             default_weights,
         )
+    _log(f"[PRESTO] Loading pretrained encoder on device={device}...")    
     model = presto.Presto.load_pretrained().to(device)
     model.eval()
 
     df_inputs = pd.read_parquet(parquet_path)
     n_obs = len(df_inputs)
+    _log(f"[PRESTO] Building masked input tensors for {n_obs} observations...")
 
     band_to_idx = {name: i for i, name in enumerate(NORMED_BANDS)}
     s2_band_keys = ["B2", "B3", "B4", "B8", "B5", "B6", "B7", "B8A", "B11", "B12"]
@@ -290,7 +320,7 @@ def extract_presto_embeddings(
         all_mask.append(mask)
         all_dw.append(dw)
 
-    print(
+    _log(
         f"[PRESTO] Masked {masked_s2_months}/{n_obs * 12} missing Sentinel-2 site-months "
         f"({100.0 * masked_s2_months / max(n_obs * 12, 1):.1f}%)."
     )
@@ -303,6 +333,8 @@ def extract_presto_embeddings(
     )
 
     num_batches = int(np.ceil(n_obs / batch_size))
+    _log(f"[PRESTO] Running encoder inference in {num_batches} batch(es) (batch_size={batch_size})...")
+    t_inf = time.perf_counter()
     all_embeddings = []
     with torch.no_grad():
         for b in range(num_batches):
@@ -319,8 +351,11 @@ def extract_presto_embeddings(
             if isinstance(embeddings, tuple):
                 embeddings = embeddings[0]
             all_embeddings.append(embeddings.cpu().numpy())
+            if (b + 1) % 5 == 0 or (b + 1) == num_batches:
+                _log(f"  -> Encoded batch {b + 1}/{num_batches} ({end}/{n_obs} obs)")
 
     embedding_matrix = np.concatenate(all_embeddings, axis=0)
+    n_valid = int(np.isfinite(embedding_matrix).all(axis=1).sum())
     embedding_cols = [f"presto_{i}" for i in range(128)]
     df_presto_features = pd.DataFrame(embedding_matrix, columns=embedding_cols, index=df_inputs.index)
     base_cols = [c for c in df_inputs.columns if not (c.startswith("m0") or c.startswith("m1"))]
@@ -328,6 +363,11 @@ def extract_presto_embeddings(
 
     out_csv_path = study_folder / "curated_for_modeling_with_presto_embeddings.csv"
     df_final.to_csv(out_csv_path, sep=";", index=False)
+    _log(
+        f"[PRESTO] Done! Inference={time.perf_counter() - t_inf:.1f}s | "
+        f"Total={time.perf_counter() - t_total:.1f}s | "
+        f"Valid embeddings={n_valid}/{n_obs} | Saved -> {out_csv_path.name}"
+    )
     return out_csv_path
 
 
@@ -340,29 +380,61 @@ def extract_tessera_embeddings(
     """Stream 128-dim TESSERA embeddings from GeoTesseraZarr and save enriched CSV."""
     from geotessera import GeoTesseraZarr
 
+    t_total = time.perf.counter()
     df_master = pd.read_csv(modeling_csv_path, sep=";")
     df_master["Year"] = df_master["Year"].astype(int)
     df_tessera_base = df_master[df_master["Year"] >= min_year].copy().reset_index(drop=True)
+    years = sorted(df_tessera_base["Year"].unique())
+    _log(
+        f"[TESSERA] Starting extraction | {len(df_tessera_base)} rows | "
+        f"years: {years} | batch_size={batch_size}"
+    )
 
     gt = GeoTesseraZarr()
     tessera_cols = [f"tessera_{i}" for i in range(128)]
     extracted_year_dfs = []
+    total_valid = 0
 
-    for y in sorted(df_tessera_base["Year"].unique()):
+    for y_idx, y in sorted(years, start=1):
+        t_yr = time.perf.counter()
         df_year = df_tessera_base[df_tessera_base["Year"] == y].copy().reset_index(drop=True)
         coords = list(zip(df_year["Longitude"], df_year["Latitude"]))
+        n_pts = len(coords)
+        num_batches = int(np.ceil(n_pts / batch_size))
+        _log(
+            f"[TESSERA] Year {y} ({y_idx}/{len(years)}) | "
+            f"{n_pts} pts in {num_batches} batch(es)..."
+        )
+
         batch_embs = []
-        for start_idx in range(0, len(coords), batch_size):
+        for b, start_idx in enumerate(range(0, n_pts, batch_size), start=1):
+            t_b = time.perf_counter()
+            end_idx = min(start_idx + batch_size, n_pts)
             batch_coords = coords[start_idx : start_idx + batch_size]
             arr = gt.sample_points(batch_coords, year=int(y))
             batch_embs.append(arr)
+            b_valid = int(np.isfinite(arr).all(axis=1).sum())
+            _log(
+                f"  -> {y} batch {b}/{num_batches} ({end_idx}/{n_pts} pts) | "
+                f"valid={b_valid}/{len(batch_coords)} | {time.perf_counter() - t_b:.1f}s"
+            )
         year_arr = np.vstack(batch_embs)
+        yr_valid = int(np.isfinite(year_arr).all(axis=1).sum())
+        total_valid += yr_valid
         df_emb = pd.DataFrame(year_arr, columns=tessera_cols)
         extracted_year_dfs.append(pd.concat([df_year, df_emb], axis=1))
+        _log(
+            f"[TESSERA] Finished {y} in {time.perf_counter() - t_yr:.1f}s | "
+            f"valid={yr_valid}/{n_pts} ({100.0 * yr_valid / max(n_pts, 1):.1f}%)"
+        )
 
     df_with_tessera = pd.concat(extracted_year_dfs, ignore_index=True)
     enriched_file = study_folder / f"{modeling_csv_path.stem}_with_tessera_embeddings.csv"
     df_with_tessera.to_csv(enriched_file, sep=";", index=False)
+    _log(
+        f"[TESSERA] Done in {time.perf_counter() - t_total:.1f}s | "
+        f"Total valid={total_valid}/{len(df_with_tessera)} | Saved -> {enriched_file.name}"
+    )
     return enriched_file
 
 
@@ -376,20 +448,27 @@ def extract_alphaearth_embeddings(
     """Extract 64-dim AlphaEarth annual embeddings via GEE and save enriched CSV."""
     import ee
 
+    t_total = time.perf_counter()
     _init_ee(gee_project)
 
     df_master = pd.read_csv(modeling_csv_path, sep=";")
     df_master["Year"] = df_master["Year"].astype(int)
     df_alpha_base = df_master[df_master["Year"] >= min_year].copy().reset_index(drop=True)
+    years = sorted(df_alpha_base["Year"].unique())
+    _log(
+        f"[AlphaEarth] Starting extraction | {len(df_alpha_base)} rows | "
+        f"years: {years} | batch_size={gee_batch_size}"
+    )
 
     alphaearth_ic = ee.ImageCollection("GOOGLE/SATELLITE_EMBEDDING/V1/ANNUAL")
     alphaearth_bands = [f"A{i:02d}" for i in range(64)]
     extracted_dfs = []
 
-    for year in sorted(df_alpha_base["Year"].unique()):
+    for y_idx, year in sorted(years, start=1):
         df_year = df_alpha_base[df_alpha_base["Year"] == year].copy()
         if df_year.empty:
             continue
+        t_yr = time.perf_counter()
         annual_mosaic = (
             alphaearth_ic.filterDate(f"{year}-01-01", f"{year + 1}-01-01")
             .select(alphaearth_bands)
@@ -402,30 +481,54 @@ def extract_alphaearth_embeddings(
         pts_fc = ee.FeatureCollection(features)
         feature_list = pts_fc.toList(pts_fc.size())
         num_batches = int(np.ceil(len(features) / gee_batch_size))
+        _log(
+            f"[AlphaEarth] Year {year} ({y_idx}/{len(years)}) | "
+            f"{len(features)} pts in {num_batches} batch(es)..."
+        )
 
         sampled_records = []
         for b in range(num_batches):
+            t_b = time.perf_counter()
             sub_fc = ee.FeatureCollection(feature_list.slice(b * gee_batch_size, (b + 1) * gee_batch_size))
             sampled_sub = annual_mosaic.reduceRegions(collection=sub_fc, reducer=ee.Reducer.first(), scale=10)
             for item in sampled_sub.getInfo()["features"]:
                 sampled_records.append(item["properties"])
+            _log(
+                f"  -> {year} batch {b + 1}/{num_batches} "
+                f"({len(sampled_records)}/{len(features)} pts) in {time.perf_counter() - t_b:.1f}s"
+            )
 
         df_sampled = pd.DataFrame(sampled_records)
         if df_sampled.empty:
+            _log(f"[AlphaEarth] WARNING: No records returned for {year}.")
             continue
         df_sampled = df_sampled.set_index("row_id").rename(
             columns={f"A{i:02d}": f"alphaearth_{i}" for i in range(64)}
         )
         alpha_cols = [f"alphaearth_{i}" for i in range(64)]
         valid_alpha_cols = [c for c in alpha_cols if c in df_sampled.columns]
+        df_joined = df_year.join(df_sampled[valid_alpha_cols])
+        yr_valid = int(df_joined[valid_alpha_cols].notna().all(axis=1).sum()) if len(valid_alpha_cols) == 64 else 0
         extracted_dfs.append(df_year.join(df_sampled[valid_alpha_cols]))
+        _log(
+            f"[AlphaEarth] Finished {year} in {time.perf_counter() - t_yr:.1f}s | "
+            f"valid={yr_valid}/{len(df_joined)}"
+        )
 
     if not extracted_dfs:
         raise RuntimeError("AlphaEarth extraction returned no records.")
 
     df_alphaearth_final = pd.concat(extracted_dfs, axis=0).sort_values(["Year", "DOY"])
+    alpha_cols = [f"alphaearth_{i}" for i in range(64)]
+    present_cols = [c for c in alpha_cols if c in df_alphaearth_final.columns]
+    total_valid = int(df_alphaearth_final[present_cols].notna().all(axis=1).sum()) if len(present_cols) == 64 else 0
+
     save_path = study_folder / "curated_for_modeling_with_alphaearth_embeddings.csv"
     df_alphaearth_final.to_csv(save_path, sep=";", index=False)
+    _log(
+        f"[AlphaEarth] Done in {time.perf_counter() - t_total:.1f}s | "
+        f"Total valid={total_valid}/{len(df_alphaearth_final)} | Saved -> {save_path.name}"
+    )
     return save_path
 
 
@@ -433,14 +536,19 @@ def extract_olmoearth_embeddings(
     study_folder: Path,
     modeling_csv_path: Path,
     store_url: str = "s3://olmoearth/olmoearth-v1-3-embeddings/embeddings.zarr",
+    endpoint: str = "https://data.source.coop",
     n_dims: int = 128,
 ) -> Path:
     """Sample and dequantize OlmoEarth v1.3 UTM Zarr embeddings and save enriched CSV."""
+    from obstore.store import S3Store
     from pyproj import Transformer
     import xarray as xr
     import zarr
 
+    t_total = time.perf_counter()
     zarr.config.set({"array.sharding_coalesce_max_gap_bytes": 0})
+    s3 = S3Store.from_url(store_url, endpoint=endpoint, skip_signature=True)
+    store = zarr.storage.ObjectStore(s3, read_only=True)
 
     df_base = pd.read_csv(modeling_csv_path, sep=";")
     df_work = df_base.reset_index(drop=True).copy()
@@ -448,36 +556,66 @@ def extract_olmoearth_embeddings(
         lonlat_to_utm_zone(float(lon), float(lat))
         for lon, lat in zip(df_work["Longitude"], df_work["Latitude"])
     ]
-    df_work["_year_str"] = df_work["Year"].astype(int).astype(str)
+    df_work["_year_int"] = df_work["Year"].astype(int)
 
+    utm_zones = sorted(df_work["_utm_zone"].unique().tolist())
+    years = sorted(df_work["_year_int"].unique().tolist())
+    _log(
+        f"[OlmoEarth] Starting extraction | {len(df_work)} rows | "
+        f"UTM zones={utm_zones} | years={years}"
+    )
+    
     emb_matrix = np.full((len(df_work), n_dims), np.nan, dtype="float32")
-    for zone_num, df_zone in df_work.groupby("_utm_zone"):
+    for z_idx, (zone_num, df_zone) in enumerate(df_work.groupby("_utm_zone"), start=1):
+        t_zone = time.perf_counter()
         group_path = f"utm{zone_num:02d}"
         epsg_code = f"EPSG:326{zone_num:02d}"
+        _log(
+            f"[OlmoEarth] Zone {group_path} ({z_idx}/{len(utm_zones)}) | "
+            f"{len(df_zone)} pts | opening Zarr group..."
+        )
         transformer = Transformer.from_crs("EPSG:4326", epsg_code, always_xy=True)
         utm_x, utm_y = transformer.transform(
             df_zone["Longitude"].to_numpy(),
             df_zone["Latitude"].to_numpy(),
         )
 
-        ds = xr.open_zarr(store_url, group=group_path)
+        ds = xr.open_zarr(store, group=group_path)
         arr = ds["embeddings"].isel(band=slice(0, n_dims))
+        time_is_int = np.issubdtype(arr["time"].dtype, np.integer)
 
-        for yr_str, idxs in df_zone.groupby("_year_str").groups.items():
+        zone_groups = list(df_zone.groupby("_year_int").groups.items())
+        for y_idx, (yr_int, idxs) in enumerate(df_zone.groupby("_year_int").groups.items(), start=1):
+            t_yr = time.perf_counter()
             pos_in_zone = df_zone.index.get_indexer(idxs)
             xs = xr.DataArray(utm_x[pos_in_zone], dims="points")
             ys = xr.DataArray(utm_y[pos_in_zone], dims="points")
-            sampled_da = arr.sel(time=yr_str).sel(x=xs, y=ys, method="nearest").squeeze(drop=True)
+            time_key = int(yr_int) if time_is_int else str(yr_int)
+            sampled_da = arr.sel(time=time_key).sel(x=xs, y=ys, method="nearest").squeeze(drop=True)
             if "points" in sampled_da.dims and "band" in sampled_da.dims:
                 sampled_da = sampled_da.transpose("points", "band")
             sampled_q = sampled_da.values
             if sampled_q.ndim == 1:
                 sampled_q = sampled_q[None, :]
-            emb_matrix[idxs, :] = dequantize_olmo(sampled_q)
+            deq = dequantize_olmo(sampled_q)
+            emb_matrix[idxs, :] = deq
+            yr_valid = int(np.isfinite(deq).all(axis=1).sum())
+            _log(
+                f"  -> {group_path} | year {yr_int} ({y_idx}/{len(zone_groups)}) | "
+                f"valid={yr_valid}/{len(idxs)} | {time.perf_counter() - t_yr:.1f}s"
+            )
 
+        _log(f"[OlmoEarth] Finished {group_path} in {time.perf_counter() - t_zone:.1f}s")
+
+    total_valid = int(np.isfinite(emb_matrix).all(axis=1).sum())
     emb_cols = [f"olmo_{i}" for i in range(n_dims)]
     df_emb = pd.DataFrame(emb_matrix, columns=emb_cols, index=df_base.index)
     df_out = pd.concat([df_base, df_emb], axis=1)
     out_csv = study_folder / "curated_for_modeling_with_olmo_embeddings.csv"
     df_out.to_csv(out_csv, sep=";", index=False)
+    _log(
+        f"[OlmoEarth] Done in {time.perf_counter() - t_total:.1f}s | "
+        f"Total valid={total_valid}/{len(df_out)} ({100.0 * total_valid / max(len(df_out), 1):.1f}%) | "
+        f"Saved -> {out_csv.name}"
+    )
     return out_csv
