@@ -3,7 +3,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import numpy as np
 import pandas as pd
 
-def _read_table(path: Path, columns: Optional[List[str]] = None) -> pd.DataFrame:
+def _read_table(path: Path, columns: Optional[List[str]] = None,sep: str = ";",) -> pd.DataFrame:
     """Read either a semicolon-delimited CSV or a Parquet file."""
     path = Path(path)
     if path.suffix.lower() == ".parquet":
