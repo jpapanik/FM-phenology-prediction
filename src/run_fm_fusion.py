@@ -71,17 +71,12 @@ def main(cfg: DictConfig) -> None:
     n_jobs = int(cfg.model.get("n_jobs", -1))
 
     if feat_mode == "pca_reduced":
-        df_eval = build_fm_feature_sets(df, embedding_cols=emb_cols, mode="unreduced")
-        gdd_cols = [c for c in df_eval.columns if c.startswith("GDD_")]
-        agdd_cols = [c for c in df_eval.columns if c.startswith("AGDD_")]
-        ndvi_cols = [c for c in df_eval.columns if c.startswith("NDVI_") or c.startswith("ANDVI_")]
+        df_eval = df
+        unred_sets = build_fm_feature_sets(df_eval, emb_cols, mode="unreduced")
+        emb_set = set(emb_cols)
         extra_sets = {
-            "M1": [],
-            "M2": ["Latitude", "Longitude"],
-            "M3": gdd_cols,
-            "M4": agdd_cols,
-            "M5": ndvi_cols,
-            "M6": ["Latitude", "Longitude"] + gdd_cols + agdd_cols + ndvi_cols,
+            k: [c for c in cols if c not in emb_set]
+            for k, cols in unred_sets.items()
         }
         labels = {
             "M1": f"M1: {emb_upper} Only",
