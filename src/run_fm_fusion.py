@@ -112,6 +112,65 @@ def main(cfg: DictConfig) -> None:
                 test_years=cfg_test_years,
                 n_jobs=n_jobs,
             )
+    elif feat_mode == "pca_dom_timesat":
+        df_dom = extract_domain_reduced_features(df, embedding_cols=emb_cols)
+        gdd_12m_cols = [
+            c for c in df_dom.columns
+            if c.startswith("GDD_sum_") and c != "GDD_sum_summer_peak"
+            ]
+        agdd_dom_cols = [c for c in df_dom.columns if c.startswith("AGDD_")]
+
+        df_eval, tsat_cols = extract_manual_timesat_features(
+            df,
+            channels["ndvi"],
+            sos_frac=float(cfg.features.get("sos_frac", 0.20)),
+            eos_frac=float(cfg.features.get("eos_frac", 0.20)),
+        )
+        for col in gdd_12m_cols + agdd_dom_cols:
+            df_eval[col] = df_dom[col].values
+
+        extra_sets = {
+            "M1": [],
+            "M2": ["Latitude", "Longitude"],
+            "M3": gdd_12m_cols,
+            "M4": agdd_dom_cols,
+            "M5": tsat_cols,
+            "M6": ["Latitude", "Longitude"] + gdd_12m_cols + agdd_dom_cols + tsat_cols,
+        }
+        labels = {
+            "M1": f"M1: {emb_upper} Only",
+            "M2": f"M2: {emb_upper} + Spatial",
+            "M3": f"M3: {emb_upper} + GDD (Dom)",
+            "M4": f"M4: {emb_upper} + AGDD (Dom)",
+            "M5": f"M5: {emb_upper} + NDVI TIMESAT",
+            "M6": f"M6: {emb_upper} + ALL",
+        }
+        if cfg.cv.name == "nested_loyocv":
+            preds_dict, actual_doy, test_years = run_pca_fm_nested_loyocv_experiment(
+                df=df_eval,
+                embedding_cols=emb_cols,
+                extra_feature_sets=extra_sets,
+                model_name=cfg.model.name,
+                n_pca_components=cfg.features.n_pca_components,
+                n_iter=int(cfg.cv.get("inner_n_iter", cfg.model.n_iter)),
+                inner_cv=str(cfg.cv.get("inner_cv", "group_kfold")),
+                inner_n_splits=int(cfg.cv.get("inner_n_splits", 4)),
+                seed=cfg.seed,
+                n_jobs=n_jobs,
+            )
+        else:
+            preds_dict, actual_doy, test_years = run_pca_fm_loyocv_experiment(
+                df=df_eval,
+                embedding_cols=emb_cols,
+                extra_feature_sets=extra_sets,
+                model_name=cfg.model.name,
+                n_pca_components=cfg.features.n_pca_components,
+                n_iter=cfg.model.n_iter,
+                seed=cfg.seed,
+                cv_years=cfg_cv_years,
+                test_years=cfg_test_years,
+                n_jobs=n_jobs,
+            )
     else:
         if feat_mode == "ts_curves_c22":
             df_eval, groups = extract_catch22_and_dl_features(
