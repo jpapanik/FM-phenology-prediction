@@ -3,6 +3,14 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import numpy as np
 import pandas as pd
 
+def _read_table(path: Path, columns: Optional[List[str]] = None) -> pd.DataFrame:
+    """Read either a semicolon-delimited CSV or a Parquet file."""
+    path = Path(path)
+    if path.suffix.lower() == ".parquet":
+        return pd.read_parquet(path, columns=columns)
+    if columns is not None:
+        return pd.read_csv(path, sep=";", usecols=columns)
+    return pd.read_csv(path, sep=";")
 
 def _numeric_suffix_sort_key(col_name: str) -> Tuple[int, str]:
     """Sort columns like 'GDD_doy_2' before 'GDD_doy_10' (and 'olmo_2' before 'olmo_10')."""
@@ -18,11 +26,18 @@ def _load_valid_embedding_keys(
     key_cols = {"Year", "Latitude", "Longitude", "DOY"}
     prefix = f"{embedding_prefix}_"
 
-    df_ref = pd.read_csv(
-        reference_csv,
-        sep=";",
-        usecols=lambda c: c in key_cols or c.startswith(prefix),
-    )
+    reference_csv = Path(reference_csv)
+    if reference_csv.suffix.lower() == ".parquet":
+        import pyarrow.parquet as pq
+        all_cols = pq.read_schema(reference_csv).names
+        keep_cols = [c for c in all_cols if c in key_cols or c.startswith(prefix)]
+        df_ref = pd.read_parquet(reference_csv, columns=keep_cols)
+    else:
+        df_ref = pd.read_csv(
+            reference_csv,
+            sep=";",
+            usecols=lambda c: c in key_cols or c.startswith(prefix),
+        )
     emb_cols = sorted(
         [c for c in df_ref.columns if c.startswith(prefix)],
         key=_numeric_suffix_sort_key,
@@ -112,7 +127,7 @@ def load_phenology_dataset(
     shared valid rows across reference FM CSVs, and return sorted DataFrame + channel groups.
     """
     csv_path = Path(csv_path)
-    df_raw = pd.read_csv(csv_path, sep=";")
+    df_raw = _read_table(csv_path, sep=";")
     df_raw["Year"] = df_raw["Year"].astype(int)
 
     gdd_cols = sorted(
