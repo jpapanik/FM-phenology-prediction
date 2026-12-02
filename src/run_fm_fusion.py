@@ -71,7 +71,7 @@ def main(cfg: DictConfig) -> None:
     n_jobs = int(cfg.model.get("n_jobs", -1))
 
     if feat_mode == "pca_reduced":
-        df_eval = build_fm_feature_sets(df, embedding_cols=emb_cols)
+        df_eval = build_fm_feature_sets(df, embedding_cols=emb_cols, mode="unreduced")
         gdd_cols = [c for c in df_eval.columns if c.startswith("GDD_")]
         agdd_cols = [c for c in df_eval.columns if c.startswith("AGDD_")]
         ndvi_cols = [c for c in df_eval.columns if c.startswith("NDVI_") or c.startswith("ANDVI_")]
