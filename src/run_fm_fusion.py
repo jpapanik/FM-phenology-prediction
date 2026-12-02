@@ -11,7 +11,7 @@ from src.evaluation.metrics import (
     get_station_ids,
     save_fold_summary_and_r2,
 )
-from src.evaluation.plots import plot_r2_decomposition_and_trajectory, plot_scatter_grid
+from src.evaluation.plots import plot_scatter_grid
 from src.features.manual_timesat_variables import extract_manual_timesat_features
 from src.features.reduction import extract_domain_reduced_features
 from src.features.timeseries_curves import extract_catch22_and_dl_features
@@ -243,7 +243,7 @@ def main(cfg: DictConfig) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     suffix = f"{emb_upper.lower()}_{cfg.model.name}_{feat_mode}{cv_tag}"
 
-    _, df_decomp, df_per_year = save_fold_summary_and_r2(
+    save_fold_summary_and_r2(
         model_entries=model_entries,
         actual_doy=actual_doy,
         years=test_years,
@@ -258,7 +258,6 @@ def main(cfg: DictConfig) -> None:
         f"{cfg.dataset.display_name}"
     )
     plot_scatter_grid(model_entries, actual_doy, title, out_dir / f"scatter_{suffix}.png")
-    plot_r2_decomposition_and_trajectory(df_decomp, df_per_year, title, out_dir, suffix)
     print(f"Saved results and figures to: {out_dir.resolve()}", flush=True)
 
 

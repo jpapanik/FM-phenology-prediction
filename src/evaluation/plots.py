@@ -43,7 +43,7 @@ def plot_scatter_grid(
     plt.savefig(save_path, dpi=300, bbox_inches="tight")
     plt.close(fig)
 
-
+# Not used currently
 def plot_r2_decomposition_and_trajectory(
     df_decomp: pd.DataFrame,
     df_per_year: pd.DataFrame,
