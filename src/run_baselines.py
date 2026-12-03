@@ -72,6 +72,37 @@ def main(cfg: DictConfig) -> None:
             "B4": "B4: NDVI",
             "B5": "B5: Combined",
         }
+    elif feat_mode == "pca_dom_timesat":
+        df_dom = extract_domain_reduced_features(df, embedding_cols=channels.get("embedding", []))
+        gdd_12m_cols = [
+            c for c in df_dom.columns
+            if c.startswith("GDD_sum_") and c != "GDD_sum_summer_peak"
+        ]
+        agdd_dom_cols = [c for c in df_dom.columns if c.startswith("AGDD_")]
+
+        df_model, tsat_cols = extract_manual_timesat_features(
+            df,
+            channels["ndvi"],
+            sos_frac=float(cfg.features.get("sos_frac", 0.20)),
+            eos_frac=float(cfg.features.get("eos_frac", 0.20)),
+        )
+        for col in gdd_12m_cols + agdd_dom_cols:
+            df_model[col] = df_dom[col].values
+
+        feature_sets = {
+            "B1": ["Latitude", "Longitude"],
+            "B2": gdd_12m_cols,
+            "B3": agdd_dom_cols,
+            "B4": tsat_cols,
+            "B5": ["Latitude", "Longitude"] + gdd_12m_cols + agdd_dom_cols + tsat_cols,
+        }
+        labels = {
+            "B1": "B1: Spatial",
+            "B2": "B2: GDD (12m)",
+            "B3": "B3: AGDD (Dom)",
+            "B4": "B4: NDVI TIMESAT",
+            "B5": "B5: Combined",
+        }
     elif feat_mode == "ts_curves_c22":
         df_model, groups = extract_catch22_and_dl_features(
             df, channels["gdd"], channels["agdd"], channels["ndvi"]
