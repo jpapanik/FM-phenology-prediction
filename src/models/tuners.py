@@ -1,3 +1,4 @@
+import re
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -13,6 +14,9 @@ from sklearn.metrics import mean_absolute_error
 from sklearn.model_selection import GroupKFold, LeaveOneGroupOut, RandomizedSearchCV
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
+
+
+_MONTHLY_COL_RE = re.compile(r"_m(0[1-9]|1[0-2])_(\d+)$")
 
 
 def get_estimator_and_search_space(
@@ -62,28 +66,85 @@ def get_estimator_and_search_space(
     raise ValueError(f"Unknown model_name '{model_name}'. Expected 'rf' or 'xgboost'.")
 
 
+def _group_monthly_embedding_cols(embedding_cols: List[str]) -> List[Tuple[str, List[str]]]:
+    """Group monthly embedding columns (*_m01_0 .. *_m12_127) in deterministic (month, dim) order."""
+    grouped: Dict[str, List[Tuple[int, str]]] = {}
+    for col in embedding_cols:
+        match = _MONTHLY_COL_RE.search(col)
+        if match:
+            month_tag, dim_idx = match.group(1), int(match.group(2))
+            grouped.setdefault(month_tag, []).append((dim_idx, col))
+
+    if not grouped:
+        raise ValueError(
+            "pca_mode='per_month' requires monthly embedding columns matching '*_m01_*..*_m12_*'. "
+            f"Sample columns seen: {embedding_cols[:5]}"
+        )
+
+    out: List[Tuple[str, List[str]]] = []
+    for month_tag in sorted(grouped.keys(), key=int):
+        cols_sorted = [c for _, c in sorted(grouped[month_tag], key=lambda x: x[0])]
+        out.append((month_tag, cols_sorted))
+    return out
+
+
 def _build_pca_preprocessor(
     embedding_cols: List[str],
     extra_cols: List[str],
     n_pca_components: int,
     seed: int,
-) -> Any:
-    """Build leak-free StandardScaler + PCA transformer for embeddings plus passthrough extra features."""
-    emb_pipe = Pipeline([
-        ("imputer", SimpleImputer(strategy="median", keep_empty_features=True)),
-        ("scaler", StandardScaler()),
-        ("pca", PCA(n_components=n_pca_components, random_state=seed)),
-    ])
-    if not extra_cols:
-        return emb_pipe
+    pca_mode: str = "global",
+) -> Tuple[Any, int]:
+    """
+    Build leak-free SimpleImputer + StandardScaler + PCA transformer for embeddings
+    plus imputed passthrough extra features.
 
-    return ColumnTransformer(
-        transformers=[
-            ("emb_pca", emb_pipe, embedding_cols),
-            ("extra", SimpleImputer(strategy="median", keep_empty_features=True), extra_cols),
-        ],
-        remainder="drop",
-    )
+    Returns
+    -------
+    (preprocessor, total_pca_dim)
+    """
+    if pca_mode == "global":
+        k = min(int(n_pca_components), len(embedding_cols))
+        emb_pipe = Pipeline([
+            ("imputer", SimpleImputer(strategy="median", keep_empty_features=True)),
+            ("scaler", StandardScaler()),
+            ("pca", PCA(n_components=k, random_state=seed)),
+        ])
+        if not extra_cols:
+            return emb_pipe, k
+
+        ct = ColumnTransformer(
+            transformers=[
+                ("emb_pca", emb_pipe, embedding_cols),
+                ("extra", SimpleImputer(strategy="median", keep_empty_features=True), extra_cols),
+            ],
+            remainder="drop",
+        )
+        return ct, k
+
+    if pca_mode == "per_month":
+        month_groups = _group_monthly_embedding_cols(embedding_cols)
+        transformers: List[Tuple[str, Any, List[str]]] = []
+        total_pca_dim = 0
+
+        for month_tag, m_cols in month_groups:
+            k = min(int(n_pca_components), len(m_cols))
+            m_pipe = Pipeline([
+                ("imputer", SimpleImputer(strategy="median", keep_empty_features=True)),
+                ("scaler", StandardScaler()),
+                ("pca", PCA(n_components=k, random_state=seed)),
+            ])
+            transformers.append((f"emb_pca_m{month_tag}", m_pipe, m_cols))
+            total_pca_dim += k
+
+        if extra_cols:
+            transformers.append(
+                ("extra", SimpleImputer(strategy="median", keep_empty_features=True), extra_cols)
+            )
+
+        return ColumnTransformer(transformers=transformers, remainder="drop"), total_pca_dim
+
+    raise ValueError(f"Unknown pca_mode '{pca_mode}'. Expected 'global' or 'per_month'.")
 
 
 def run_loyocv_experiment(
@@ -234,12 +295,14 @@ def run_pca_fm_loyocv_experiment(
     cv_years: Optional[List[int]] = None,
     test_years: Optional[List[int]] = None,
     n_jobs: int = -1,
+    pca_mode: str = "global",
 ) -> Tuple[Dict[str, np.ndarray], np.ndarray, np.ndarray]:
     """
     Leak-free PCA + FM LOYOCV tuning each fusion subset (M1-M6) independently.
 
     StandardScaler and PCA are fit strictly inside each training fold via Pipeline.
-    Supports held-out `test_years` or full-panel LOYOCV fallback when `cv_years`/`test_years` are None.
+    Supports `pca_mode='global'` (single PCA across all embedding_cols) or
+    `pca_mode='per_month'` (separate PCA per calendar month *_m01_*..*_m12_*).
     """
     y_all = df["DOY"].to_numpy(dtype=float)
     years_all = df["Year"].astype(int).values
@@ -268,14 +331,16 @@ def run_pca_fm_loyocv_experiment(
         for idx, (model_key, extra_cols) in enumerate(extra_feature_sets.items(), start=1):
             t0 = time.perf_counter()
             all_cols = embedding_cols + extra_cols
-            n_effective_feats = n_pca_components + len(extra_cols)
+            prep, total_pca_dim = _build_pca_preprocessor(
+                embedding_cols, extra_cols, n_pca_components, seed, pca_mode=pca_mode
+            )
+            n_effective_feats = total_pca_dim + len(extra_cols)
             print(
                 f"  [PCA-LOYOCV] [{idx}/{total_sets}] {model_key} "
-                f"({n_pca_components} PCs + {len(extra_cols)} extra = {n_effective_feats} features)...",
+                f"({total_pca_dim} PCs [{pca_mode}] + {len(extra_cols)} extra = {n_effective_feats} features)...",
                 flush=True,
             )
 
-            prep = _build_pca_preprocessor(embedding_cols, extra_cols, n_pca_components, seed)
             base_est, param_dist = get_estimator_and_search_space(
                 model_name,
                 n_effective_feats,
@@ -316,9 +381,11 @@ def run_pca_fm_loyocv_experiment(
     for idx, (model_key, extra_cols) in enumerate(extra_feature_sets.items(), start=1):
         t0 = time.perf_counter()
         all_cols = embedding_cols + extra_cols
-        n_effective_feats = n_pca_components + len(extra_cols)
+        prep, total_pca_dim = _build_pca_preprocessor(
+            embedding_cols, extra_cols, n_pca_components, seed, pca_mode=pca_mode
+        )
+        n_effective_feats = total_pca_dim + len(extra_cols)
 
-        prep = _build_pca_preprocessor(embedding_cols, extra_cols, n_pca_components, seed)
         base_est, param_dist = get_estimator_and_search_space(
             model_name,
             n_effective_feats,
@@ -351,12 +418,13 @@ def run_pca_fm_loyocv_experiment(
         predictions[model_key] = oof_preds
         oof_mae = float(mean_absolute_error(y_all, oof_preds))
         print(
-            f"  [PCA-LOYOCV] [{idx}/{total_sets}] {model_key} (full LOYOCV) finished in "
-            f"{time.perf_counter() - t0:.1f}s | OOF MAE: {oof_mae:.2f} d",
+            f"  [PCA-LOYOCV] [{idx}/{total_sets}] {model_key} (full LOYOCV, {total_pca_dim} PCs [{pca_mode}]) "
+            f"finished in {time.perf_counter() - t0:.1f}s | OOF MAE: {oof_mae:.2f} d",
             flush=True,
         )
 
     return predictions, y_all.copy(), years_all.copy()
+
 
 def _build_inner_cv(inner_cv: str, inner_n_splits: int, n_train_years: int) -> Any:
     """Return inner group CV splitter for nested LOYOCV."""
@@ -463,9 +531,12 @@ def run_pca_fm_nested_loyocv_experiment(
     inner_n_splits: int = 4,
     seed: int = 42,
     n_jobs: int = -1,
+    pca_mode: str = "global",
 ) -> Tuple[Dict[str, np.ndarray], np.ndarray, np.ndarray]:
     """
     Leak-free Nested LOYOCV with StandardScaler + PCA fit strictly inside each fold.
+
+    Supports `pca_mode='global'` or `pca_mode='per_month'`.
     """
     total_sets = len(extra_feature_sets)
     years_all = df["Year"].astype(int).values
@@ -479,12 +550,15 @@ def run_pca_fm_nested_loyocv_experiment(
     for idx, (model_key, extra_cols) in enumerate(extra_feature_sets.items(), start=1):
         t0 = time.perf_counter()
         all_cols = embedding_cols + extra_cols
-        n_effective_feats = n_pca_components + len(extra_cols)
+        _, total_pca_dim = _build_pca_preprocessor(
+            embedding_cols, extra_cols, n_pca_components, seed, pca_mode=pca_mode
+        )
+        n_effective_feats = total_pca_dim + len(extra_cols)
         oof_preds = np.empty(len(df), dtype=float)
 
         print(
             f"  [PCA-Nested] [{idx}/{total_sets}] {model_key} "
-            f"({n_pca_components} PCs + {len(extra_cols)} extra = {n_effective_feats} features)...",
+            f"({total_pca_dim} PCs [{pca_mode}] + {len(extra_cols)} extra = {n_effective_feats} features)...",
             flush=True,
         )
 
@@ -493,7 +567,9 @@ def run_pca_fm_nested_loyocv_experiment(
             te_mask = years_all == yr
             inner_splitter = _build_inner_cv(inner_cv, inner_n_splits, len(unique_years) - 1)
 
-            prep = _build_pca_preprocessor(embedding_cols, extra_cols, n_pca_components, seed)
+            prep, _ = _build_pca_preprocessor(
+                embedding_cols, extra_cols, n_pca_components, seed, pca_mode=pca_mode
+            )
             base_est, param_dist = get_estimator_and_search_space(
                 model_name,
                 n_effective_feats,
