@@ -71,6 +71,7 @@ def main(cfg: DictConfig) -> None:
     n_jobs = int(cfg.model.get("n_jobs", -1))
 
     if feat_mode == "pca_reduced":
+        pca_mode = str(cfg.features.get("pca_mode", "global"))
         df_eval = df
         unred_sets = build_fm_feature_sets(df_eval, emb_cols, mode="unreduced")
         emb_set = set(emb_cols)
@@ -98,6 +99,7 @@ def main(cfg: DictConfig) -> None:
                 inner_n_splits=int(cfg.cv.get("inner_n_splits", 4)),
                 seed=cfg.seed,
                 n_jobs=n_jobs,
+                pca_mode=pca_mode,
             )
         else:
             preds_dict, actual_doy, test_years = run_pca_fm_loyocv_experiment(
@@ -111,8 +113,10 @@ def main(cfg: DictConfig) -> None:
                 cv_years=cfg_cv_years,
                 test_years=cfg_test_years,
                 n_jobs=n_jobs,
+                pca_mode=pca_mode,
             )
-    elif feat_mode == "pca_dom_timesat":
+    elif feat_mode in ("pca_dom_timesat", "pca_red_timesat_monthly"):
+        pca_mode = str(cfg.features.get("pca_mode", "global"))
         df_dom = extract_domain_reduced_features(df, embedding_cols=emb_cols)
         gdd_12m_cols = [
             c for c in df_dom.columns
@@ -157,6 +161,7 @@ def main(cfg: DictConfig) -> None:
                 inner_n_splits=int(cfg.cv.get("inner_n_splits", 4)),
                 seed=cfg.seed,
                 n_jobs=n_jobs,
+                pca_mode=pca_mode,
             )
         else:
             preds_dict, actual_doy, test_years = run_pca_fm_loyocv_experiment(
@@ -170,6 +175,7 @@ def main(cfg: DictConfig) -> None:
                 cv_years=cfg_cv_years,
                 test_years=cfg_test_years,
                 n_jobs=n_jobs,
+                pca_mode=pca_mode,
             )
     else:
         if feat_mode == "ts_curves_c22":

@@ -1,0 +1,4 @@
+name: presto_monthly
+prefix: presto
+file: curated_for_modeling_with_presto_monthly_embeddings.parquet
+dim: 1536

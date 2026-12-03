@@ -1,4 +1,4 @@
-"""Head-to-head comparison of Unreduced vs. PCA-Reduced results (RF vs. XGBoost)."""
+"""Head-to-head comparison of feature modes across FMs and Baselines (RF vs. XGBoost)."""
 
 import argparse
 from pathlib import Path
@@ -32,9 +32,36 @@ ALGOS: List[Tuple[str, str]] = [
     ("xgboost", "XGBoost"),
 ]
 
+# mode_key -> (full_label, short_label)
+MODE_LABELS: Dict[str, Tuple[str, str]] = {
+    "unreduced": ("Unreduced", "Unred"),
+    "domain_reduced": ("Domain-Reduced", "Dom. Red."),
+    "pca_reduced": ("PCA-Reduced (24-d)", "PCA"),
+    "pca_dom_timesat": ("PCA (24-d) + Monthly GDD + Biweekly AGDD + NDVI TIMESAT", "PCA+Reduced"),
+}
+
+BASELINE_LABELS: Dict[str, str] = {
+    "unreduced": "Baseline (Unred)",
+    "domain_reduced": "Baseline (Dom. Red.)",
+    "pca_dom_timesat": "Baseline (Reduced)",
+}
+
+
+def _mode_labels(mode: str) -> Tuple[str, str]:
+    if mode in MODE_LABELS:
+        return MODE_LABELS[mode]
+    pretty = mode.replace("_", " ").title()
+    return pretty, pretty
+
+
+def _baseline_label(mode: str) -> str:
+    if mode in BASELINE_LABELS:
+        return BASELINE_LABELS[mode]
+    return f"Baseline ({mode})"
+
 
 def discover_dataset_dir(results_root: Path, cv_prefix: str = "NESTED_LOYOCV") -> Path:
-    """Locate the dataset folder containing NESTED_LOYOCV_* subdirectories."""
+    """Locate the dataset folder containing {cv_prefix}_* subdirectories."""
     if any(results_root.glob(f"{cv_prefix}_*")):
         return results_root
     candidates = sorted({p.parent for p in results_root.rglob(f"{cv_prefix}_*") if p.is_dir()})
@@ -119,19 +146,35 @@ def _read_run_metrics(run_dir: Path) -> Dict[str, Dict[str, float]]:
 
 
 def load_paired_data(
-    dataset_dir: Path, cv_prefix: str = "NESTED_LOYOCV"
-) -> Tuple[pd.DataFrame, Dict[Tuple[str, str, str], Dict[str, float]]]:
-    """Load paired Unreduced vs. PCA metrics for all FMs plus Baseline reference rows."""
-    # Baseline references: (algo_id, feat_mode, B_key) -> metrics
+    dataset_dir: Path,
+    cv_prefix: str = "NESTED_LOYOCV",
+    ref_mode: str = "unreduced",
+    target_mode: str = "pca_reduced",
+) -> Tuple[pd.DataFrame, Dict[Tuple[str, str, str], Dict[str, float]], List[str]]:
+    """Load paired Ref vs. Target metrics for all FMs plus available Baseline reference rows."""
+    # pca_reduced uses unreduced weather/NDVI, so its matching baseline is "unreduced"
+    ref_base_mode = "unreduced" if ref_mode == "pca_reduced" else ref_mode
+    tgt_base_mode = "unreduced" if target_mode == "pca_reduced" else target_mode
+
+    candidate_base_modes: List[str] = []
+    for m in (ref_base_mode, tgt_base_mode):
+        if m not in candidate_base_modes:
+            candidate_base_modes.append(m)
+
     baselines: Dict[Tuple[str, str, str], Dict[str, float]] = {}
     base_dir = dataset_dir / f"{cv_prefix}_BASELINES"
-    for algo_id, _ in ALGOS:
-        for feat_mode in ("unreduced", "domain_reduced"):
+    present_base_modes: List[str] = []
+    for feat_mode in candidate_base_modes:
+        found_any = False
+        for algo_id, _ in ALGOS:
             m_dict = _read_run_metrics(base_dir / f"{algo_id}_{feat_mode}")
+            if m_dict:
+                found_any = True
             for b_key, vals in m_dict.items():
                 baselines[(algo_id, feat_mode, b_key)] = vals
+        if found_any or feat_mode == ref_base_mode:
+            present_base_modes.append(feat_mode)
 
-    # Paired FM rows
     rows = []
     for src_id, src_label, aliases, _ in FM_SOURCES:
         src_dir = None
@@ -142,14 +185,14 @@ def load_paired_data(
                 break
 
         for algo_id, algo_label in ALGOS:
-            unred = _read_run_metrics(src_dir / f"{algo_id}_unreduced") if src_dir else {}
-            pca = _read_run_metrics(src_dir / f"{algo_id}_pca_reduced") if src_dir else {}
+            ref_m = _read_run_metrics(src_dir / f"{algo_id}_{ref_mode}") if src_dir else {}
+            tgt_m = _read_run_metrics(src_dir / f"{algo_id}_{target_mode}") if src_dir else {}
 
             for mod_name, m_key, b_key in MODALITIES:
-                u = unred.get(m_key, {})
-                p = pca.get(m_key, {})
-                b_u = baselines.get((algo_id, "unreduced", b_key), {}) if b_key else {}
-                b_d = baselines.get((algo_id, "domain_reduced", b_key), {}) if b_key else {}
+                u = ref_m.get(m_key, {})
+                p = tgt_m.get(m_key, {})
+                b_ref = baselines.get((algo_id, ref_base_mode, b_key), {}) if b_key else {}
+                b_tgt = baselines.get((algo_id, tgt_base_mode, b_key), {}) if b_key else {}
 
                 u_mae, p_mae = u.get("MAE", np.nan), p.get("MAE", np.nan)
                 u_rmse, p_rmse = u.get("RMSE", np.nan), p.get("RMSE", np.nan)
@@ -165,59 +208,66 @@ def load_paired_data(
                         "Source_Label": src_label,
                         "Modality": mod_name,
                         "Model_Key": m_key,
-                        "Base_Unred_MAE": b_u.get("MAE", np.nan),
-                        "Base_Dom_MAE": b_d.get("MAE", np.nan),
-                        "Unred_MAE": u_mae,
-                        "PCA_MAE": p_mae,
-                        "Delta_MAE": p_mae - u_mae,  # negative = PCA improved
-                        "Unred_RMSE": u_rmse,
-                        "PCA_RMSE": p_rmse,
+                        "Ref_Mode": ref_mode,
+                        "Target_Mode": target_mode,
+                        "Base_Ref_MAE": b_ref.get("MAE", np.nan),
+                        "Base_Target_MAE": b_tgt.get("MAE", np.nan),
+                        "Ref_MAE": u_mae,
+                        "Target_MAE": p_mae,
+                        "Delta_MAE": p_mae - u_mae,  # negative = target improved
+                        "Ref_RMSE": u_rmse,
+                        "Target_RMSE": p_rmse,
                         "Delta_RMSE": p_rmse - u_rmse,
-                        "Base_Unred_R2": b_u.get("Global_R2", np.nan),
-                        "Base_Dom_R2": b_d.get("Global_R2", np.nan),
-                        "Unred_R2": u_r2,
-                        "PCA_R2": p_r2,
-                        "Delta_R2": p_r2 - u_r2,  # positive = PCA improved
-                        "Unred_Spatial_R2": u_sr2,
-                        "PCA_Spatial_R2": p_sr2,
+                        "Base_Ref_R2": b_ref.get("Global_R2", np.nan),
+                        "Base_Target_R2": b_tgt.get("Global_R2", np.nan),
+                        "Ref_R2": u_r2,
+                        "Target_R2": p_r2,
+                        "Delta_R2": p_r2 - u_r2,  # positive = target improved
+                        "Ref_Spatial_R2": u_sr2,
+                        "Target_Spatial_R2": p_sr2,
                         "Delta_Spatial_R2": p_sr2 - u_sr2,
-                        "Unred_Temporal_R2": u_tr2,
-                        "PCA_Temporal_R2": p_tr2,
+                        "Ref_Temporal_R2": u_tr2,
+                        "Target_Temporal_R2": p_tr2,
                         "Delta_Temporal_R2": p_tr2 - u_tr2,
                     }
                 )
 
-    return pd.DataFrame(rows), baselines
+    return pd.DataFrame(rows), baselines, present_base_modes
 
 
 def render_comparison_table(
     df: pd.DataFrame,
     baselines: Dict[Tuple[str, str, str], Dict[str, float]],
+    base_modes: List[str],
     metric: str,
     out_path: Path,
     cv_label: str = "Nested LOYOCV",
+    ref_mode: str = "unreduced",
+    target_mode: str = "pca_reduced",
 ) -> None:
     """
     Side-by-side RF | XGBoost matrix:
-      Rows 0-1: Baseline (Unreduced) and Baseline (Domain Red.) references
-      Rows 2-5: 4 FMs showing `Unred -> PCA` and `(delta)` per modality.
-    Green = PCA beats Unreduced; Soft Red = PCA worse than Unreduced; Bold border = best PCA cell.
+      Top 1-2 rows: Standalone Baseline references
+      Bottom 4 rows: 4 FMs showing `Ref -> Target` and `(delta)` per modality.
     """
+    ref_full, ref_short = _mode_labels(ref_mode)
+    tgt_full, tgt_short = _mode_labels(target_mode)
+
     is_mae = metric == "MAE"
-    u_col = "Unred_MAE" if is_mae else "Unred_R2"
-    p_col = "PCA_MAE" if is_mae else "PCA_R2"
+    u_col = "Ref_MAE" if is_mae else "Ref_R2"
+    p_col = "Target_MAE" if is_mae else "Target_R2"
     d_col = "Delta_MAE" if is_mae else "Delta_R2"
     b_metric = "MAE" if is_mae else "Global_R2"
 
-    row_labels = [
-        "Baseline (Unred)",
-    ] + [lbl for _, lbl, _, _ in FM_SOURCES]
+    n_ref_rows = len(base_modes)
+    row_labels = [_baseline_label(m) for m in base_modes] + [lbl for _, lbl, _, _ in FM_SOURCES]
     col_labels = [f"{m}\n({mk})" for m, mk, _ in MODALITIES]
 
     n_rows = len(row_labels)
     n_cols = len(col_labels)
 
-    fig, axes = plt.subplots(1, 2, figsize=(20.0, 6.2), dpi=300)
+    fig_h = 6.2 if n_ref_rows == 1 else 6.9
+    fig, axes = plt.subplots(1, 2, figsize=(20.5, fig_h), dpi=300)
     fig.patch.set_facecolor("white")
 
     HEADER_BG = "#1B365D"
@@ -231,22 +281,21 @@ def render_comparison_table(
     GRID_EDGE = "#CBD5E1"
     NA_TEXT = "#94A3B8"
 
-    raw_widths = [1.55] + [1.05] * n_cols
+    raw_widths = [1.75] + [1.05] * n_cols
     col_widths = [w / sum(raw_widths) for w in raw_widths]
-    header_h = 0.16
+    header_h = 0.15
     row_h = (1.0 - header_h) / n_rows
 
     for ax, (algo_id, algo_label) in zip(axes, ALGOS):
         ax.axis("off")
         sub_a = df[df["Algo"] == algo_id]
 
-        # Build text + state matrices
         cell_text = [["" for _ in range(n_cols)] for _ in range(n_rows)]
         cell_state = [["ref" for _ in range(n_cols)] for _ in range(n_rows)]
-        pca_vals = np.full((len(FM_SOURCES), n_cols), np.nan)
+        tgt_vals = np.full((len(FM_SOURCES), n_cols), np.nan)
 
-        # Reference rows (0 = Baseline Unreduced)
-        for r_ref, feat_mode in ((0, "unreduced"),):
+        # Reference baseline rows (0..n_ref_rows-1)
+        for r_ref, feat_mode in enumerate(base_modes):
             for c_i, (_, _, b_key) in enumerate(MODALITIES):
                 if b_key is None:
                     cell_text[r_ref][c_i] = "\u2014"
@@ -257,9 +306,9 @@ def render_comparison_table(
                 else:
                     cell_text[r_ref][c_i] = f"{val:.2f}" if is_mae else f"{val:.3f}"
 
-        # FM rows (2..5)
+        # FM rows
         for f_i, (src_id, _, _, _) in enumerate(FM_SOURCES):
-            r_i = f_i + 1
+            r_i = f_i + n_ref_rows
             for c_i, (mod_name, _, _) in enumerate(MODALITIES):
                 row = sub_a[(sub_a["Source"] == src_id) & (sub_a["Modality"] == mod_name)]
                 if row.empty:
@@ -268,7 +317,7 @@ def render_comparison_table(
                     continue
                 r0 = row.iloc[0]
                 u_val, p_val, d_val = r0[u_col], r0[p_col], r0[d_col]
-                pca_vals[f_i, c_i] = p_val
+                tgt_vals[f_i, c_i] = p_val
 
                 if pd.isna(u_val) and pd.isna(p_val):
                     cell_text[r_i][c_i] = "N/A"
@@ -292,22 +341,21 @@ def render_comparison_table(
                         worsened = d_val < -1e-9
                     cell_state[r_i][c_i] = "win" if improved else ("lose" if worsened else "neutral")
 
-        # Best overall PCA cell in this algorithm panel
+        # Best overall Target cell in this algorithm panel
         best_rc = None
-        if np.isfinite(pca_vals).any():
-            flat = int(np.nanargmin(pca_vals) if is_mae else np.nanargmax(pca_vals))
-            best_rc = (flat // n_cols + 1, flat % n_cols)
+        if np.isfinite(tgt_vals).any():
+            flat = int(np.nanargmin(tgt_vals) if is_mae else np.nanargmax(tgt_vals))
+            best_rc = (flat // n_cols + n_ref_rows, flat % n_cols)
 
-        # Panel win summary in subtitle
         valid_d = sub_a[d_col].dropna()
         if not valid_d.empty:
             n_wins = int((valid_d < -1e-9).sum() if is_mae else (valid_d > 1e-9).sum())
             mean_d = float(valid_d.mean())
             d_str = f"{mean_d:+.2f} d" if is_mae else f"{mean_d:+.3f}"
-            panel_title = f"{algo_label}  |  PCA improves {n_wins}/{len(valid_d)} cells (mean \u0394 = {d_str})"
+            panel_title = f"{algo_label}  |  {tgt_short} improves {n_wins}/{len(valid_d)} cells (mean \u0394 = {d_str})"
         else:
             panel_title = algo_label
-        ax.set_title(panel_title, fontsize=11.5, fontweight="bold", color="#0F172A", pad=10)
+        ax.set_title(panel_title, fontsize=11.0, fontweight="bold", color="#0F172A", pad=10)
 
         table_data = [[row_labels[r]] + cell_text[r] for r in range(n_rows)]
         headers = ["Source"] + col_labels
@@ -321,7 +369,7 @@ def render_comparison_table(
             bbox=[0.0, 0.0, 1.0, 1.0],
         )
         tbl.auto_set_font_size(False)
-        fs = 8.6
+        fs = 8.5
 
         for (r_idx, c_idx), cell in tbl.get_celld().items():
             cell.set_edgecolor(GRID_EDGE)
@@ -337,8 +385,8 @@ def render_comparison_table(
             cell.set_height(row_h)
 
             if c_idx == 0:
-                cell.set_facecolor("#E2E8F0" if data_r < 1 else ROW_HDR_BG)
-                cell.set_text_props(color="#0F172A", fontweight="bold", fontsize=8.8, ha="left")
+                cell.set_facecolor("#E2E8F0" if data_r < n_ref_rows else ROW_HDR_BG)
+                cell.set_text_props(color="#0F172A", fontweight="bold", fontsize=8.6, ha="left")
                 cell.PAD = 0.05
                 continue
 
@@ -369,19 +417,20 @@ def render_comparison_table(
 
     m_label = "Pooled MAE (days, \u2193 lower is better)" if is_mae else "Global Pooled R\u00b2 (\u2191 higher is better)"
     fig.suptitle(
-        f"{cv_label}: Unreduced \u2192 PCA-Reduced Comparison (24-d)\u2014 {m_label}",
-        fontsize=14.0,
+        f"{cv_label}: {ref_full} \u2192 {tgt_full} \u2014 {m_label}",
+        fontsize=13.5,
         fontweight="bold",
         color="#0F172A",
         y=0.98,
     )
+    row_word = "Top row shows" if n_ref_rows == 1 else "Top rows show"
     fig.text(
         0.5,
         0.02,
         (
-            "FM cells show: Unreduced \u2192 PCA (\u0394 = PCA \u2212 Unreduced). "
-            "Green = PCA improves over Unreduced; Red = PCA worsens; bold border = best PCA cell per model. "
-            "Top row shows standalone Baseline (Unreduced) references."
+            f"FM cells show: {ref_short} \u2192 {tgt_short} (\u0394 = {tgt_short} \u2212 {ref_short}). "
+            f"Green = {tgt_short} improves over {ref_short}; Red = worsens; bold border = best {tgt_short} cell per model. "
+            f"{row_word} standalone Baseline references."
         ),
         ha="center",
         va="bottom",
@@ -395,8 +444,17 @@ def render_comparison_table(
     plt.close(fig)
 
 
-def render_delta_figure(df: pd.DataFrame, out_path: Path, cv_label: str = "Nested LOYOCV") -> None:
+def render_delta_figure(
+    df: pd.DataFrame,
+    out_path: Path,
+    cv_label: str = "Nested LOYOCV",
+    ref_mode: str = "unreduced",
+    target_mode: str = "pca_reduced",
+) -> None:
     """2x2 grouped bar chart of Delta MAE (top) and Delta R^2 (bottom) for RF (left) vs XGBoost (right)."""
+    ref_full, ref_short = _mode_labels(ref_mode)
+    tgt_full, tgt_short = _mode_labels(target_mode)
+
     fig, axes = plt.subplots(2, 2, figsize=(15.5, 8.6), dpi=300, sharex=True)
     fig.patch.set_facecolor("white")
 
@@ -407,12 +465,11 @@ def render_delta_figure(df: pd.DataFrame, out_path: Path, cv_label: str = "Neste
     width = 0.19
 
     row_specs = [
-        ("Delta_MAE", "\u0394 MAE = PCA \u2212 Unreduced (days)\n(\u2193 negative = PCA improves)", True),
-        ("Delta_R2", "\u0394 Global R\u00b2 = PCA \u2212 Unreduced\n(\u2191 positive = PCA improves)", False),
+        ("Delta_MAE", f"\u0394 MAE = {tgt_short} \u2212 {ref_short} (days)\n(\u2193 negative = {tgt_short} improves)", True),
+        ("Delta_R2", f"\u0394 Global R\u00b2 = {tgt_short} \u2212 {ref_short}\n(\u2191 positive = {tgt_short} improves)", False),
     ]
 
     for row_i, (col, ylabel, neg_is_good) in enumerate(row_specs):
-        # Shared y-limits across RF and XGBoost in each metric row for fair visual comparison
         all_vals = df[col].dropna().to_numpy(dtype=float)
         if all_vals.size > 0:
             max_abs = float(np.max(np.abs(all_vals)))
@@ -425,7 +482,6 @@ def render_delta_figure(df: pd.DataFrame, out_path: Path, cv_label: str = "Neste
             ax = axes[row_i, col_i]
             sub_a = df[df["Algo"] == algo_id]
 
-            # Light green tint on the "PCA improves" half
             if neg_is_good:
                 ax.axhspan(ylim[0], 0, color="#DCFCE7", alpha=0.35, zorder=0)
             else:
@@ -475,8 +531,8 @@ def render_delta_figure(df: pd.DataFrame, out_path: Path, cv_label: str = "Neste
         fontsize=10.0,
     )
     fig.suptitle(
-        f"{cv_label}: Effect of PCA (24-d) Reduction vs. Unreduced Features (\u0394 = PCA \u2212 Unreduced)",
-        fontsize=14.0,
+        f"{cv_label}: Effect of {tgt_full} vs. {ref_full} (\u0394 = {tgt_short} \u2212 {ref_short})",
+        fontsize=13.5,
         fontweight="bold",
         color="#0F172A",
         y=0.985,
@@ -487,8 +543,16 @@ def render_delta_figure(df: pd.DataFrame, out_path: Path, cv_label: str = "Neste
     plt.close(fig)
 
 
-def print_summary(df: pd.DataFrame, cv_label: str = "Nested LOYOCV") -> None:
-    print(f"\n=== PCA vs. UNREDUCED SUMMARY ({cv_label.upper()}) ===")
+def print_summary(
+    df: pd.DataFrame,
+    cv_label: str = "Nested LOYOCV",
+    ref_mode: str = "unreduced",
+    target_mode: str = "pca_reduced",
+) -> None:
+    _, ref_short = _mode_labels(ref_mode)
+    _, tgt_short = _mode_labels(target_mode)
+
+    print(f"\n=== {tgt_short.upper()} vs. {ref_short.upper()} SUMMARY ({cv_label.upper()}) ===")
     for algo_id, algo_label in ALGOS:
         sub = df[df["Algo"] == algo_id].dropna(subset=["Delta_MAE", "Delta_R2"])
         if sub.empty:
@@ -506,15 +570,15 @@ def print_summary(df: pd.DataFrame, cv_label: str = "Nested LOYOCV") -> None:
     mod_grp = (
         df.dropna(subset=["Delta_MAE", "Delta_R2"])
         .groupby(["Algo", "Modality"], sort=False)[
-            ["Unred_MAE", "PCA_MAE", "Delta_MAE", "Unred_R2", "PCA_R2", "Delta_R2"]
+            ["Ref_MAE", "Target_MAE", "Delta_MAE", "Ref_R2", "Target_R2", "Delta_R2"]
         ]
         .mean()
         .reset_index()
     )
     print(mod_grp.to_string(index=False, float_format=lambda v: f"{v:.3f}"))
 
-    print("\n=== TOP 10 BIGGEST PCA GAINS (BY \u0394 MAE) ===")
-    cols = ["Algo", "Source", "Modality", "Unred_MAE", "PCA_MAE", "Delta_MAE", "Unred_R2", "PCA_R2", "Delta_R2"]
+    print(f"\n=== TOP 10 BIGGEST {tgt_short.upper()} GAINS (BY \u0394 MAE) ===")
+    cols = ["Algo", "Source", "Modality", "Ref_MAE", "Target_MAE", "Delta_MAE", "Ref_R2", "Target_R2", "Delta_R2"]
     print(
         df.dropna(subset=["Delta_MAE"])
         .nsmallest(10, "Delta_MAE")[cols]
@@ -523,26 +587,61 @@ def print_summary(df: pd.DataFrame, cv_label: str = "Nested LOYOCV") -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Compare Nested LOYOCV Unreduced vs. PCA (24-d) results.")
+    parser = argparse.ArgumentParser(description="Compare two feature modes across FMs and Baselines.")
     parser.add_argument("--results-dir", type=Path, default=Path("results"))
-    parser.add_argument("--out-dir", type=Path, default=Path("results/unreduced_vs_pca"))
+    parser.add_argument("--out-dir", type=Path, default=None)
     parser.add_argument("--cv-prefix", type=str, default="NESTED_LOYOCV")
+    parser.add_argument("--ref-mode", type=str, default="unreduced")
+    parser.add_argument("--target-mode", type=str, default="pca_reduced")
     args = parser.parse_args()
 
+    out_dir = args.out_dir or (
+        Path("results") / f"{args.ref_mode}_vs_{args.target_mode}_{args.cv_prefix.lower()}"
+    )
     dataset_dir = discover_dataset_dir(args.results_dir, cv_prefix=args.cv_prefix)
-    print(f"Scanning: {dataset_dir.resolve()}")
+    print(f"Scanning: {dataset_dir.resolve()}  ({args.ref_mode} -> {args.target_mode})")
 
-    df, baselines = load_paired_data(dataset_dir, cv_prefix=args.cv_prefix)
-    args.out_dir.mkdir(parents=True, exist_ok=True)
+    df, baselines, base_modes = load_paired_data(
+        dataset_dir,
+        cv_prefix=args.cv_prefix,
+        ref_mode=args.ref_mode,
+        target_mode=args.target_mode,
+    )
+    out_dir.mkdir(parents=True, exist_ok=True)
 
     cv_label = args.cv_prefix.replace("_", " ").title().replace("Loyocv", "LOYOCV")
+    tag = f"{args.ref_mode}_vs_{args.target_mode}"
 
-    df.to_csv(args.out_dir / "unreduced_vs_pca_comparison.csv", index=False)
-    render_comparison_table(df, baselines, "MAE", args.out_dir / "table_unreduced_vs_pca_mae.png", cv_label=cv_label)
-    render_comparison_table(df, baselines, "Global_R2", args.out_dir / "table_unreduced_vs_pca_r2.png", cv_label=cv_label)
-    render_delta_figure(df, args.out_dir / "fig_unreduced_vs_pca_delta.png", cv_label=cv_label)
-    print_summary(df, cv_label=cv_label)
-    print(f"\nSaved outputs to: {args.out_dir.resolve()}")
+    df.to_csv(out_dir / f"{tag}_comparison.csv", index=False)
+    render_comparison_table(
+        df,
+        baselines,
+        base_modes,
+        "MAE",
+        out_dir / f"table_{tag}_mae.png",
+        cv_label=cv_label,
+        ref_mode=args.ref_mode,
+        target_mode=args.target_mode,
+    )
+    render_comparison_table(
+        df,
+        baselines,
+        base_modes,
+        "Global_R2",
+        out_dir / f"table_{tag}_r2.png",
+        cv_label=cv_label,
+        ref_mode=args.ref_mode,
+        target_mode=args.target_mode,
+    )
+    render_delta_figure(
+        df,
+        out_dir / f"fig_{tag}_delta.png",
+        cv_label=cv_label,
+        ref_mode=args.ref_mode,
+        target_mode=args.target_mode,
+    )
+    print_summary(df, cv_label=cv_label, ref_mode=args.ref_mode, target_mode=args.target_mode)
+    print(f"\nSaved outputs to: {out_dir.resolve()}")
 
 
 if __name__ == "__main__":

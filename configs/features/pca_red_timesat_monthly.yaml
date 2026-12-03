@@ -1,0 +1,6 @@
+name: pca_red_timesat_monthly
+use_pca: true
+pca_mode: per_month
+n_pca_components: 6      # 6 PCs per month x 12 months = 72 dims
+sos_frac: 0.20
+eos_frac: 0.20
