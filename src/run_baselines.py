@@ -1,8 +1,9 @@
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import hydra
 import numpy as np
+import pandas as pd
 from omegaconf import DictConfig
 from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
 
@@ -14,30 +15,79 @@ from src.evaluation.metrics import (
 from src.evaluation.plots import plot_scatter_grid
 from src.features.manual_timesat_variables import extract_manual_timesat_features
 from src.features.reduction import extract_domain_reduced_features
-from src.features.timeseries_curves import extract_catch22_and_dl_features
 from src.load_data.load_dataset import build_baseline_feature_sets, load_phenology_dataset
 from src.models.tuners import run_loyocv_experiment, run_nested_loyocv_experiment
 
 
 def _build_alignment_refs(cfg: DictConfig, study_dir: Path) -> Optional[List[Tuple[Path, str]]]:
+    """
+    Resolve reference FM embedding files from `configs/config.yaml` so baselines
+    are evaluated on the exact same station-year intersection as all Foundation Models.
+    """
     raw_refs = cfg.get("sample_alignment_refs", None)
     if not raw_refs:
         return None
     return [(study_dir / r["file"], str(r["prefix"])) for r in raw_refs]
 
+
 def _get_doy_filter_ref_years(cfg: DictConfig) -> Optional[List[int]]:
+    """
+    Determine which years are used to compute Q25/Q75 for Tukey DOY outlier filtering.
+
+    - Under `loyocv` with explicit `cv_years`/`test_years`: fit bounds strictly on
+      `cv_years` (e.g., 2017-2023) so held-out test years do not influence the bounds.
+    - Under `nested_loyocv`: returns None (applies full-panel coarse typo filter, e.g., 4x IQR).
+    """
     if cfg.cv.name == "nested_loyocv":
         return None
     if cfg.cv.get("cv_years") and cfg.cv.get("test_years"):
         return list(cfg.cv.cv_years)
     return None
 
+
+def _build_reduced_env_df(
+    df: pd.DataFrame,
+    channels: Dict[str, List[str]],
+    cfg: DictConfig,
+) -> Tuple[pd.DataFrame, List[str], List[str], List[str]]:
+    """
+    Construct the standard reduced environmental feature set:
+    1. 12 monthly GDD sums (`GDD_sum_*`, excluding redundant `GDD_sum_summer_peak`).
+    2. Domain-reduced AGDD milestones/summaries (`AGDD_*`, excluding daily `AGDD_doy_*`).
+    3. Savitzky-Golay / TIMESAT-style NDVI phenology metrics (SOS, EOS, peak, amplitude, etc.).
+    """
+    df_dom = extract_domain_reduced_features(df, embedding_cols=channels.get("embedding", []))
+    gdd_12m_cols = [
+        c for c in df_dom.columns
+        if c.startswith("GDD_sum_") and c != "GDD_sum_summer_peak"
+    ]
+    agdd_dom_cols = [
+        c for c in df_dom.columns
+        if c.startswith("AGDD_") and not c.startswith("AGDD_doy_")
+    ]
+
+    df_out, tsat_cols = extract_manual_timesat_features(
+        df,
+        channels["ndvi"],
+        sos_frac=float(cfg.features.get("sos_frac", 0.20)),
+        eos_frac=float(cfg.features.get("eos_frac", 0.20)),
+    )
+    for col in gdd_12m_cols + agdd_dom_cols:
+        df_out[col] = df_dom[col].values
+
+    return df_out, gdd_12m_cols, agdd_dom_cols, tsat_cols
+
+
 @hydra.main(version_base=None, config_path="../configs", config_name="config")
 def main(cfg: DictConfig) -> None:
+    # ------------------------------------------------------------------
+    # 1. Load, align across FMs, and apply Tukey DOY typo filtering
+    # ------------------------------------------------------------------
     study_dir = Path(cfg.data_root) / cfg.dataset.folder
     csv_path = study_dir / cfg.dataset.baseline_file
     alignment_refs = _build_alignment_refs(cfg, study_dir)
     strict_alignment = bool(cfg.get("strict_alignment", True))
+
     raw_iqr_mult = cfg.get("doy_outlier_iqr_multiplier", None)
     doy_iqr_multiplier = float(raw_iqr_mult) if raw_iqr_mult is not None else None
     doy_iqr_ref_years = _get_doy_filter_ref_years(cfg)
@@ -50,7 +100,10 @@ def main(cfg: DictConfig) -> None:
         doy_iqr_multiplier=doy_iqr_multiplier,
         doy_iqr_ref_years=doy_iqr_ref_years,
     )
-    
+
+    # ------------------------------------------------------------------
+    # 2. Build B1-B5 baseline feature subsets (unreduced vs. reduced)
+    # ------------------------------------------------------------------
     feat_mode = cfg.features.name
     if feat_mode == "unreduced":
         df_model = df
@@ -62,33 +115,10 @@ def main(cfg: DictConfig) -> None:
             "B4": "B4: NDVI",
             "B5": "B5: Combined",
         }
-    elif feat_mode == "domain_reduced":
-        df_model = extract_domain_reduced_features(df)
-        feature_sets = build_baseline_feature_sets(df_model, mode="domain_reduced")
-        labels = {
-            "B1": "B1: Spatial",
-            "B2": "B2: GDD",
-            "B3": "B3: AGDD",
-            "B4": "B4: NDVI",
-            "B5": "B5: Combined",
-        }
-    elif feat_mode == "pca_dom_timesat":
-        df_dom = extract_domain_reduced_features(df, embedding_cols=channels.get("embedding", []))
-        gdd_12m_cols = [
-            c for c in df_dom.columns
-            if c.startswith("GDD_sum_") and c != "GDD_sum_summer_peak"
-        ]
-        agdd_dom_cols = [c for c in df_dom.columns if c.startswith("AGDD_")]
-
-        df_model, tsat_cols = extract_manual_timesat_features(
-            df,
-            channels["ndvi"],
-            sos_frac=float(cfg.features.get("sos_frac", 0.20)),
-            eos_frac=float(cfg.features.get("eos_frac", 0.20)),
+    elif feat_mode == "reduced":
+        df_model, gdd_12m_cols, agdd_dom_cols, tsat_cols = _build_reduced_env_df(
+            df, channels, cfg
         )
-        for col in gdd_12m_cols + agdd_dom_cols:
-            df_model[col] = df_dom[col].values
-
         feature_sets = {
             "B1": ["Latitude", "Longitude"],
             "B2": gdd_12m_cols,
@@ -103,35 +133,15 @@ def main(cfg: DictConfig) -> None:
             "B4": "B4: NDVI TIMESAT",
             "B5": "B5: Combined",
         }
-    elif feat_mode == "ts_curves_c22":
-        df_model, groups = extract_catch22_and_dl_features(
-            df, channels["gdd"], channels["agdd"], channels["ndvi"]
-        )
-        all_c22 = groups["gdd_c22"] + groups["agdd_c22"] + groups["ndvi_c22"]
-        feature_sets = {
-            "B1_GDD_c22": groups["gdd_c22"],
-            "B2_AGDD_c22": groups["agdd_c22"],
-            "B3_NDVI_c22": groups["ndvi_c22"],
-            "B4_NDVI_DoubleLogistic": groups["ndvi_dl"],
-            "B5_All_c22_plus_DL": all_c22 + groups["ndvi_dl"],
-        }
-        labels = {k: k for k in feature_sets}
-    elif feat_mode == "manual_timesat_variables":
-        df_model, tsat_cols = extract_manual_timesat_features(
-            df,
-            channels["ndvi"],
-            sos_frac=float(cfg.features.get("sos_frac", 0.20)),
-            eos_frac=float(cfg.features.get("eos_frac", 0.20)),
-        )
-        feature_sets = {
-            "B1_NDVI_TIMESAT": tsat_cols,
-        }
-        labels = {
-            "B1_NDVI_TIMESAT": "B1: NDVI TIMESAT",
-        }
     else:
-        raise ValueError(f"Unsupported features.name='{feat_mode}' for run_baselines.py")
+        raise ValueError(
+            f"Unsupported features.name='{feat_mode}' for run_baselines.py. "
+            "Expected 'unreduced' or 'reduced'."
+        )
 
+    # ------------------------------------------------------------------
+    # 3. Run CV & hyperparameter tuning (LOYOCV or Nested LOYOCV)
+    # ------------------------------------------------------------------
     all_station_ids = get_station_ids(df_model)
     cfg_cv_years = list(cfg.cv.cv_years) if cfg.cv.get("cv_years") else None
     cfg_test_years = list(cfg.cv.test_years) if cfg.cv.get("test_years") else None
@@ -148,6 +158,7 @@ def main(cfg: DictConfig) -> None:
             seed=cfg.seed,
             n_jobs=n_jobs,
         )
+        # Spatial/Temporal R2 decomposition computes station means across all OOF years
         station_climatology = None
     else:
         preds_dict, actual_doy, test_years = run_loyocv_experiment(
@@ -160,6 +171,8 @@ def main(cfg: DictConfig) -> None:
             test_years=cfg_test_years,
             n_jobs=n_jobs,
         )
+        # When evaluating a 2-year holdout (2024-2025), compute station climatology
+        # strictly on training/CV years (2017-2023) to avoid noisy 2-point station means
         if cfg_cv_years is not None and cfg_test_years is not None:
             station_climatology = compute_station_climatology(
                 df_model.loc[df_model["Year"].astype(int).isin(cfg_cv_years)]
@@ -167,12 +180,16 @@ def main(cfg: DictConfig) -> None:
         else:
             station_climatology = None
 
+    # Match station ID vector length to the evaluated rows (test_years only vs. full panel)
     if cfg_test_years is not None:
         te_mask = df_model["Year"].astype(int).isin(cfg_test_years).values
         eval_station_ids = all_station_ids[te_mask]
     else:
         eval_station_ids = all_station_ids
 
+    # ------------------------------------------------------------------
+    # 4. Print console metrics and save CSVs + scatter plot
+    # ------------------------------------------------------------------
     model_entries = [(k, labels[k], preds_dict[k]) for k in feature_sets]
     print(
         f"\n=== BASELINES BENCHMARK ({cfg.dataset.display_name} | "
@@ -185,10 +202,11 @@ def main(cfg: DictConfig) -> None:
         r2 = r2_score(actual_doy, p)
         print(
             f"  {label:28s} -> MAE: {mae:5.2f} d | RMSE: {rmse:5.2f} d | "
-            f"R²: {r2:6.3f}",
+            f"R\u00b2: {r2:6.3f}",
             flush=True,
         )
 
+    # Output path: results/<dataset>/<CV>_BASELINES/<model>_<feat_mode>/
     cv_upper = str(cfg.cv.name).upper()
     cv_tag = f"_{cfg.cv.name}" if cfg.cv.name != "loyocv" else ""
     run_folder = f"{cfg.model.name}_{feat_mode}"
@@ -207,8 +225,8 @@ def main(cfg: DictConfig) -> None:
     )
 
     title = (
-        f"Baselines ({cfg.model.name.upper()} | {feat_mode} | {cfg.cv.name}) — N={len(actual_doy)}\n"
-        f"{cfg.dataset.display_name}"
+        f"Baselines ({cfg.model.name.upper()} | {feat_mode} | {cfg.cv.name}) "
+        f"\u2014 N={len(actual_doy)}\n{cfg.dataset.display_name}"
     )
     plot_scatter_grid(model_entries, actual_doy, title, out_dir / f"scatter_{suffix}.png")
     print(f"Saved results and figures to: {out_dir.resolve()}", flush=True)

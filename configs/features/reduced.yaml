@@ -1,0 +1,5 @@
+name: reduced
+use_pca: false
+# set the relative seasonal amplitude thresholds used to determine the Start of Season (SOS) and End of Season (EOS) dates.
+sos_frac: 0.20
+eos_frac: 0.20

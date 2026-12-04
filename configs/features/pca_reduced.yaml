@@ -1,4 +1,8 @@
 name: pca_reduced
 use_pca: true
-n_pca_components: 24
-minirocket_k: 10
+pca_mode: global
+# Float in (0, 1) = explained variance ratio (e.g., 0.95); positive int = fixed PCs (e.g., 24)
+n_pca_components: 0.95
+# set the relative seasonal amplitude thresholds used to determine the Start of Season (SOS) and End of Season (EOS) dates.
+sos_frac: 0.20
+eos_frac: 0.20

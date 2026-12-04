@@ -9,7 +9,7 @@ defaults:
 
 # Tukey IQR DOY outlier filter: keep [Q25 - k*IQR, Q75 + k*IQR]
 # (Q25/Q75 fit strictly on training/CV years). Set to `null` on CLI to disable.
-doy_outlier_iqr_multiplier: 1.5
+doy_outlier_iqr_multiplier: 4
 
 seed: 42
 data_root: ${oc.env:DATA_ROOT,modeling_data}
@@ -27,7 +27,7 @@ sample_alignment_refs:
     prefix: presto
   - file: curated_for_modeling_with_olmo_embeddings.csv
     prefix: olmo
-strict_alignment: false # Set true on final full-FM runs to catch missing files loudly
+strict_alignment: false  # Set true on final full-FM runs to catch missing files loudly
 
 hydra:
   run:

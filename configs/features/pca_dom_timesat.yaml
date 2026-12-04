@@ -1,5 +1,0 @@
-name: pca_dom_timesat
-use_pca: true
-n_pca_components: 24
-sos_frac: 0.20
-eos_frac: 0.20

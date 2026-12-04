@@ -1,0 +1,5 @@
+name: pca_unreduced
+use_pca: true
+pca_mode: global
+# Float in (0, 1) = explained variance ratio (e.g., 0.95); positive int = fixed PCs (e.g., 24)
+n_pca_components: 0.95
