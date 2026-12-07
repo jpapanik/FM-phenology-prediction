@@ -139,7 +139,7 @@ def extract_presto_raw_inputs(
 
         sampled_records = []
         for b in range(num_batches):
-            t_b = time.pref_counter()
+            t_b = time.perf_counter()
             sub_fc = ee.FeatureCollection(feature_list.slice(b * gee_batch_size, (b + 1) * gee_batch_size))
             sampled = year_stack.reduceRegions(collection=sub_fc, reducer=ee.Reducer.first(), scale=10)
             for feat in sampled.getInfo()["features"]:
@@ -395,7 +395,7 @@ def extract_tessera_embeddings(
     extracted_year_dfs = []
     total_valid = 0
 
-    for y_idx, y in sorted(years, start=1):
+    for y_idx, y in enumerate(years, start=1):
         t_yr = time.perf.counter()
         df_year = df_tessera_base[df_tessera_base["Year"] == y].copy().reset_index(drop=True)
         coords = list(zip(df_year["Longitude"], df_year["Latitude"]))
@@ -464,7 +464,7 @@ def extract_alphaearth_embeddings(
     alphaearth_bands = [f"A{i:02d}" for i in range(64)]
     extracted_dfs = []
 
-    for y_idx, year in sorted(years, start=1):
+    for y_idx, year in enumerate(years, start=1):
         df_year = df_alpha_base[df_alpha_base["Year"] == year].copy()
         if df_year.empty:
             continue

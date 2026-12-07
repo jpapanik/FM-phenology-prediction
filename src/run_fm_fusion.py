@@ -67,8 +67,12 @@ def _build_reduced_env_df(
     ]
     agdd_dom_cols = [
         c for c in df_dom.columns
-        if c.startswith("AGDD_") and not c.startswith("AGDD_doy_")
+        if c.startswith("AGDD_")
     ]
+    if not (0 < len(agdd_dom_cols) < 50):
+        raise ValueError(
+            f"Expected compact domain AGDD checkpoints in df_dom, got {len(agdd_dom_cols)}: {agdd_dom_cols[:10]}"
+        )
 
     df_out, tsat_cols = extract_manual_timesat_features(
         df,
