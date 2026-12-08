@@ -1,0 +1,14 @@
+name: phenology-olmo
+channels:
+  - conda-forge
+dependencies:
+  - python=3.11
+  - pip
+  - numpy
+  - pandas
+  - pyproj
+  - earthengine-api
+  - pip:
+      - torch
+      - torchvision
+      - huggingface_hub

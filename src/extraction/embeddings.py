@@ -3,7 +3,8 @@
 from pathlib import Path
 import time
 from typing import List, Optional, Sequence
-
+import io
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import numpy as np
 import pandas as pd
 
@@ -619,3 +620,296 @@ def extract_olmoearth_embeddings(
         f"Saved -> {out_csv.name}"
     )
     return out_csv
+
+# =============================================================================
+# OlmoEarth v1.3 Sub-Annual / Monthly Raw Chip Extraction (Stage 1: GEE -> .npz)
+# =============================================================================
+
+# Exact OlmoEarth Sentinel-2 L2A band order (10m: B2,B3,B4,B8 | 20m: B5,B6,B7,B8A,B11,B12 | 60m: B1,B9).
+# Note: GEE band names omit leading zeros on single-digit bands (e.g., "B2" instead of "B02").
+OLMO_S2_BANDS = ["B2", "B3", "B4", "B8", "B5", "B6", "B7", "B8A", "B11", "B12", "B1", "B9"]
+OLMO_S1_BANDS = ["VV", "VH"]
+
+# Explicit sentinel values used when a pixel/month has no valid scenes (e.g., cloudy German winter).
+# Stage 2 detects these sentinels and converts them to OlmoEarth's MaskValue.MISSING.
+S2_NODATA = 0          # Stored as int16 (valid S2 SR reflectance is > 0)
+S1_NODATA = -9999.0    # Stored as float32 (valid S1 dB backscatter is typically -35 to +5 dB)
+
+
+def _init_ee_highvolume(gee_project: str) -> None:
+    """Initialize GEE on the high-volume endpoint, recommended for parallel computePixels calls."""
+    import ee
+
+    highvol_url = "https://earthengine-highvolume.googleapis.com"
+    try:
+        ee.Initialize(project=gee_project, opt_url=highvol_url)
+    except Exception:
+        ee.Authenticate()
+        ee.Initialize(project=gee_project, opt_url=highvol_url)
+
+
+def _build_olmo_year_image(
+    year: int,
+    region_bounds=None,
+    scl_keep_codes: Sequence[int] = (4, 5, 6, 7),
+    max_cloud_pct: float = 80.0,
+):
+    """Build one 168-band GEE Image for a calendar year: 12 months x (12 S2 + 2 S1 bands).
+
+    Uses a fully-masked dummy image merged into each monthly collection instead of
+    ee.Algorithms.If(ic.size().gt(0), ...) so GEE never runs global scene counts while still
+    guaranteeing all 168 bands exist even for completely empty/cloudy winter months.
+    """
+    import ee
+
+    scl_codes = list(scl_keep_codes)
+
+    def _mask_s2_scl(img):
+        """Keep clear vegetation/bare/water/unclassified pixels (SCL 4, 5, 6, 7) as float32."""
+        scl = img.select("SCL")
+        clear_mask = scl.remap(scl_codes, [1] * len(scl_codes), 0).eq(1)
+        return img.select(OLMO_S2_BANDS).updateMask(clear_mask).toFloat()
+
+    # Fully-masked constant images: ignored by .median() whenever real scenes exist,
+    # but preserve all band names if a monthly collection is empty.
+    dummy_s2 = (
+        ee.Image.constant([0.0] * len(OLMO_S2_BANDS))
+        .rename(OLMO_S2_BANDS)
+        .toFloat()
+        .updateMask(ee.Image(0))
+    )
+    dummy_s1 = (
+        ee.Image.constant([0.0] * len(OLMO_S1_BANDS))
+        .rename(OLMO_S1_BANDS)
+        .toFloat()
+        .updateMask(ee.Image(0))
+    )
+    dummy_s2_ic = ee.ImageCollection([dummy_s2])
+    dummy_s1_ic = ee.ImageCollection([dummy_s1])
+
+    monthly_imgs = []
+    band_names: List[str] = []
+
+    for m in range(1, 13):
+        start = f"{year}-{m:02d}-01"
+        end = f"{year + 1}-01-01" if m == 12 else f"{year}-{m + 1:02d}-01"
+
+        # Sentinel-2 L2A monthly median composite (SCL-masked)
+        s2_ic = (
+            ee.ImageCollection("COPERNICUS/S2_SR_HARMONIZED")
+            .filterDate(start, end)
+            .filter(ee.Filter.lt("CLOUDY_PIXEL_PERCENTAGE", max_cloud_pct))
+        )
+        if region_bounds is not None:
+            s2_ic = s2_ic.filterBounds(region_bounds)
+        s2_ic = s2_ic.map(_mask_s2_scl)
+        s2_comp = dummy_s2_ic.merge(s2_ic).median().unmask(S2_NODATA).toFloat()
+
+        # Sentinel-1 IW GRD monthly median composite (VV + VH in dB)
+        s1_ic = (
+            ee.ImageCollection("COPERNICUS/S1_GRD")
+            .filterDate(start, end)
+            .filter(ee.Filter.listContains("transmitterReceiverPolarisation", "VV"))
+            .filter(ee.Filter.listContains("transmitterReceiverPolarisation", "VH"))
+            .filter(ee.Filter.eq("instrumentMode", "IW"))
+        )
+        if region_bounds is not None:
+            s1_ic = s1_ic.filterBounds(region_bounds)
+        s1_ic = s1_ic.select(OLMO_S1_BANDS).map(lambda img: img.toFloat())
+        s1_comp = dummy_s1_ic.merge(s1_ic).median().unmask(S1_NODATA).toFloat()
+
+        monthly_imgs.append(s2_comp.addBands(s1_comp))
+        band_names.extend([f"m{m:02d}_s2_{b}" for b in OLMO_S2_BANDS])
+        band_names.extend([f"m{m:02d}_s1_{b}" for b in OLMO_S1_BANDS])
+
+    return ee.Image.cat(monthly_imgs).rename(band_names)
+
+
+def _fetch_single_chip(
+    year_img,
+    lon: float,
+    lat: float,
+    chip_size: int = 32,
+    scale_m: float = 10.0,
+    max_retries: int = 4,
+):
+    """Fetch one centered (H x W) 12-month chip via GEE computePixels in the point's local UTM CRS."""
+    import ee
+    from pyproj import Transformer
+
+    # Project station (lon, lat) into its local northern-hemisphere UTM zone (meters)
+    utm_zone = lonlat_to_utm_zone(lon, lat)
+    epsg_code = f"EPSG:326{utm_zone:02d}"
+    transformer = Transformer.from_crs("EPSG:4326", epsg_code, always_xy=True)
+    cx, cy = transformer.transform(lon, lat)
+
+    # Place the grid origin so the station sits at the center pixel (chip_size // 2, chip_size // 2).
+    # For chip_size=32 at 10m, this gives a 320m x 320m chip with a 16-pixel (160m) margin on all sides.
+    half_extent = (chip_size / 2.0) * scale_m
+    origin_x = cx - half_extent
+    origin_y = cy + half_extent
+
+    request = {
+        "expression": year_img,
+        "fileFormat": "NUMPY_NDARRAY",
+        "grid": {
+            "dimensions": {"width": chip_size, "height": chip_size},
+            "affineTransform": {
+                "scaleX": scale_m,
+                "shearX": 0.0,
+                "translateX": origin_x,
+                "shearY": 0.0,
+                "scaleY": -scale_m,  # Negative scaleY because image rows go North -> South
+                "translateY": origin_y,
+            },
+            "crsCode": epsg_code,
+        },
+    }
+
+    # Retry ONLY the GEE network call (so any local parsing error fails fast without wasting retries)
+    raw = None
+    last_err = None
+    for attempt in range(max_retries):
+        try:
+            raw = ee.data.computePixels(request)
+            break
+        except Exception as exc:
+            last_err = exc
+            # Exponential backoff (2s, 4s, 8s, 16s) for transient GEE 429/503 throttling
+            time.sleep(2.0 ** (attempt + 1))
+
+    if raw is None:
+        raise RuntimeError(f"computePixels failed after {max_retries} retries at ({lon}, {lat}): {last_err}")
+
+    # earthengine-api returns a structured np.ndarray directly for fileFormat="NUMPY_NDARRAY"
+    # (handle raw bytes too just in case an older client returns serialized .npy bytes)
+    if isinstance(raw, np.ndarray):
+        struct_arr = raw
+    else:
+        struct_arr = np.load(io.BytesIO(raw))
+
+    s2_chip = np.empty((12, len(OLMO_S2_BANDS), chip_size, chip_size), dtype=np.int16)
+    s1_chip = np.empty((12, len(OLMO_S1_BANDS), chip_size, chip_size), dtype=np.float32)
+
+    for m in range(1, 13):
+        for b_idx, b in enumerate(OLMO_S2_BANDS):
+            vals = struct_arr[f"m{m:02d}_s2_{b}"]
+            s2_chip[m - 1, b_idx] = np.clip(np.rint(vals), -32768, 32767).astype(np.int16)
+        for b_idx, b in enumerate(OLMO_S1_BANDS):
+            s1_chip[m - 1, b_idx] = struct_arr[f"m{m:02d}_s1_{b}"].astype(np.float32)
+
+    return s2_chip, s1_chip
+
+
+def extract_olmoearth_raw_chips(
+    study_folder: Path,
+    modeling_csv_path: Path,
+    gee_project: str = "thesis-phenology",
+    min_year: int = 2017,
+    chip_size: int = 32,
+    max_workers: int = 16,
+    max_rows: Optional[int] = None,
+    overwrite: bool = False,
+) -> Path:
+    """Download and cache 12-month 32x32 S2+S1 chips per year for local OlmoEarth GPU inference.
+
+    Saved layout:
+        <study_folder>/olmo_raw_chips/chips_<year>.npz
+    Each .npz stores:
+        - row_ids: original integer row indices from modeling_csv_path
+        - lats, lons: station coordinates
+        - s2: (N, 12, 12, H, W) int16
+        - s1: (N, 12, 2, H, W) float32
+        - ok_mask: (N,) bool indicating successful GEE download
+    """
+    import ee
+
+    t_total = time.perf_counter()
+    _init_ee_highvolume(gee_project)
+
+    # Read master modeling CSV; preserve its original row index so Stage 2 aligns rows 1-to-1
+    df = pd.read_csv(modeling_csv_path, sep=";")
+    df["Year"] = df["Year"].astype(int)
+    df = df[df["Year"] >= min_year].copy()
+    if max_rows is not None:
+        df = df.head(max_rows).copy()
+
+    chip_dir = study_folder / "olmo_raw_chips"
+    chip_dir.mkdir(parents=True, exist_ok=True)
+
+    years = sorted(df["Year"].unique().tolist())
+    _log(
+        f"[OlmoEarth-GEE] Starting {chip_size}x{chip_size} chip extraction | "
+        f"{len(df)} rows | years={years} | workers={max_workers}"
+    )
+
+    for y_idx, year in enumerate(years, start=1):
+        out_npz = chip_dir / f"chips_{year}.npz"
+        if out_npz.exists() and not overwrite:
+            _log(f"[OlmoEarth-GEE] Skipping {year} (already cached: {out_npz.name}; pass --overwrite to redo)")
+            continue
+
+        t_yr = time.perf_counter()
+        df_yr = df[df["Year"] == year].copy()
+        row_ids = df_yr.index.to_numpy(dtype=np.int64)
+        lons = df_yr["Longitude"].to_numpy(dtype=np.float64)
+        lats = df_yr["Latitude"].to_numpy(dtype=np.float64)
+
+        n_pts = len(df_yr)
+        s2_all = np.full((n_pts, 12, len(OLMO_S2_BANDS), chip_size, chip_size), S2_NODATA, dtype=np.int16)
+        s1_all = np.full((n_pts, 12, len(OLMO_S1_BANDS), chip_size, chip_size), S1_NODATA, dtype=np.float32)
+        ok_mask = np.zeros(n_pts, dtype=bool)
+
+        # Restrict GEE collections to the bounding box of this year's stations (+0.05 deg buffer)
+        year_bounds = ee.Geometry.Rectangle(
+            [
+                float(lons.min()) - 0.05,
+                float(lats.min()) - 0.05,
+                float(lons.max()) + 0.05,
+                float(lats.max()) + 0.05,
+            ]
+        )
+
+        # Build the year's 168-band GEE computation graph once, then sample each station chip in parallel
+        year_img = _build_olmo_year_image(year, region_bounds=year_bounds)
+        _log(f"[OlmoEarth-GEE] Year {year} ({y_idx}/{len(years)}) | fetching {n_pts} chips...")
+
+        completed = 0
+        failed = 0
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            future_to_pos = {
+                pool.submit(_fetch_single_chip, year_img, float(lons[i]), float(lats[i]), chip_size): i
+                for i in range(n_pts)
+            }
+            for fut in as_completed(future_to_pos):
+                pos = future_to_pos[fut]
+                try:
+                    s2_c, s1_c = fut.result()
+                    s2_all[pos] = s2_c
+                    s1_all[pos] = s1_c
+                    ok_mask[pos] = True
+                except Exception as exc:
+                    failed += 1
+                    _log(f"  ! Failed row_id={row_ids[pos]} ({lats[pos]:.4f}, {lons[pos]:.4f}): {exc}")
+
+                completed += 1
+                if completed % 100 == 0 or completed == n_pts:
+                    _log(
+                        f"  -> {year}: {completed}/{n_pts} done "
+                        f"(failed={failed}) | {time.perf_counter() - t_yr:.1f}s"
+                    )
+
+        # Persist each year immediately so an interrupted job can resume cleanly from the next year
+        np.savez_compressed(
+            out_npz,
+            row_ids=row_ids,
+            lats=lats,
+            lons=lons,
+            s2=s2_all,
+            s1=s1_all,
+            ok_mask=ok_mask,
+        )
+        _log(f"[OlmoEarth-GEE] Saved {out_npz.name} in {time.perf_counter() - t_yr:.1f}s")
+
+    _log(f"[OlmoEarth-GEE] All years finished in {time.perf_counter() - t_total:.1f}s -> {chip_dir}")
+    return chip_dir
