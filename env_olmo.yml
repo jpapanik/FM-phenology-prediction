@@ -8,7 +8,9 @@ dependencies:
   - pandas
   - pyproj
   - earthengine-api
+  - pyarrow
   - pip:
       - torch
       - torchvision
       - huggingface_hub
+      - git+https://github.com/allenai/olmoearth_pretrain.git
