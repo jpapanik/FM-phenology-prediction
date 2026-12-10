@@ -4,7 +4,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
-from scipy.stats import ks_2samp
+from scipy.stats import gaussian_kde, ks_2samp
 from sklearn.decomposition import PCA
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.linear_model import LogisticRegression
@@ -54,6 +54,58 @@ def adversarial_auc(X_tr: np.ndarray, X_te: np.ndarray) -> tuple[float, float]:
     return auc_lr, auc_rf
 
 
+def plot_shift_kde(
+    ax: plt.Axes,
+    groups: list[tuple[str, np.ndarray, str, bool]],
+    xlabel: str,
+    title: str,
+    show_legend: bool = True,
+) -> None:
+    """
+    Plot smooth 1D KDE curves comparing distribution shift across splits:
+      - groups: list of (label, 1D_values, hex_color, fill_under_curve)
+      - Reproduces the clean shaded-reference + unshaded-comparison density layout.
+    """
+    cleaned = []
+    for label, vals, color, fill in groups:
+        arr = np.asarray(vals, dtype=float)
+        arr = arr[np.isfinite(arr)]
+        if len(arr) >= 2 and np.std(arr) > 1e-8:
+            cleaned.append((label, arr, color, fill))
+
+    if not cleaned:
+        ax.axis("off")
+        return
+
+    # Shared evaluation grid with 12% padding on both tails so curves decay smoothly to 0
+    all_vals = np.concatenate([arr for _, arr, _, _ in cleaned])
+    x_min, x_max = float(np.min(all_vals)), float(np.max(all_vals))
+    pad = 0.12 * (x_max - x_min) if x_max > x_min else 1.0
+    x_grid = np.linspace(x_min - pad, x_max + pad, 400)
+
+    max_density = 0.0
+    for label, arr, color, fill in cleaned:
+        kde = gaussian_kde(arr)
+        y_grid = kde(x_grid)
+        max_density = max(max_density, float(np.max(y_grid)))
+
+        # Smooth density outline
+        ax.plot(x_grid, y_grid, color=color, linewidth=2.2, alpha=0.75, label=label)
+        # Light translucent fill only for the baseline training distribution
+        if fill:
+            ax.fill_between(x_grid, 0.0, y_grid, color=color, alpha=0.18)
+
+    ax.set_xlim(x_grid[0], x_grid[-1])
+    ax.set_ylim(0.0, max_density * 1.12)
+    ax.set_yticks([])  # Match clean density axis without numeric y-tick clutter
+    ax.set_ylabel("Density", fontsize=10)
+    ax.set_xlabel(xlabel, fontsize=10)
+    ax.set_title(title, fontsize=11, pad=8)
+
+    if show_legend:
+        ax.legend(loc="upper right", frameon=True, framealpha=0.9, fontsize=8.5)
+
+
 def main() -> None:
     df, channels = load_phenology_dataset(
         STUDY_DIR / "curated_for_modeling.csv",
@@ -64,6 +116,8 @@ def main() -> None:
     df["Split"] = np.where(df["Year"].isin(TEST_YEARS), "Test (2024-25)", "Train (2017-23)")
     tr_mask = df["Year"].isin(TRAIN_YEARS).values
     te_mask = df["Year"].isin(TEST_YEARS).values
+    te24_mask = (df["Year"].values == 2024)
+    te25_mask = (df["Year"].values == 2025)
 
     # ------------------------------------------------------------------
     # 1. TARGET (DOY) SHIFT & OUTLIERS
@@ -139,8 +193,8 @@ def main() -> None:
         print("\nConcept shift check — Linear relationship DOY ~ AGDD_doy_126:")
         for label, mask in [
             ("Train (2017-23)", tr_mask),
-            ("Test  (2024)   ", df["Year"].values == 2024),
-            ("Test  (2025)   ", df["Year"].values == 2025),
+            ("Test  (2024)   ", te24_mask),
+            ("Test  (2025)   ", te25_mask),
         ]:
             x, y = df.loc[mask, "AGDD_doy_126"].values, df.loc[mask, "DOY"].values
             valid = (y >= 90) & (y <= 175)
@@ -164,7 +218,8 @@ def main() -> None:
         auc_lr, auc_rf = adversarial_auc(df.loc[tr_mask, cols].values, df.loc[te_mask, cols].values)
         print(f"  {name:20s} -> LogReg AUC: {auc_lr:.3f} | RF AUC: {auc_rf:.3f}")
 
-    fm_pca_plots = []
+    # Store 1st Principal Component (PC1) of each FM embedding for 1D KDE shift plots
+    fm_pc1_plots = []
     for prefix, fname in FM_SPECS:
         fpath = STUDY_DIR / fname
         if not fpath.exists():
@@ -181,69 +236,81 @@ def main() -> None:
         auc_lr, auc_rf = adversarial_auc(X_emb[tr_fm], X_emb[te_fm])
         print(f"  FM: {prefix.upper():16s} -> LogReg AUC: {auc_lr:.3f} | RF AUC: {auc_rf:.3f}")
 
-        # 2D PCA projection for visual inspection
-        Z = PCA(n_components=2, random_state=42).fit_transform(StandardScaler().fit_transform(X_emb))
-        fm_pca_plots.append((prefix.upper(), Z, df_fm["Year"].values))
+        # Fit PCA on standardized embeddings and keep PC1 + explained variance %
+        pca = PCA(n_components=1, random_state=42)
+        pc1 = pca.fit_transform(StandardScaler().fit_transform(X_emb))[:, 0]
+        var_pct = float(pca.explained_variance_ratio_[0] * 100.0)
+        fm_pc1_plots.append((prefix.upper(), pc1, var_pct, df_fm["Year"].values))
 
     # ------------------------------------------------------------------
-    # 5. DIAGNOSTIC FIGURE
+    # 5. DIAGNOSTIC KDE DENSITY FIGURE (TRAIN VS 2024 VS 2025)
     # ------------------------------------------------------------------
-    n_fm = len(fm_pca_plots)
-    fig, axes = plt.subplots(2, max(2, n_fm), figsize=(4.5 * max(2, n_fm), 8.5))
+    n_fm = len(fm_pc1_plots)
+    ncols = max(2, n_fm)
+    fig, axes = plt.subplots(2, ncols, figsize=(5.2 * ncols, 8.2))
 
-    # Top-left: DOY distribution by year
-    ax0 = axes[0, 0]
-    years = sorted(df["Year"].unique())
-    data_by_yr = [df.loc[df["Year"] == y, "DOY"].values for y in years]
-    bp = ax0.boxplot(data_by_yr, tick_labels=years, patch_artist=True, showfliers=True)
-    for patch, y in zip(bp["boxes"], years):
-        patch.set_facecolor("salmon" if y in TEST_YEARS else "steelblue")
-        patch.set_alpha(0.7)
-    ax0.set_title("Target DOY Distribution by Year\n(Blue=Train, Red=Test)")
-    ax0.set_ylabel("Heading DOY (BBCH 51)")
-    ax0.tick_params(axis="x", rotation=45)
-    ax0.grid(True, axis="y", linestyle=":", alpha=0.6)
+    # Color palette matching reference style: shaded blue baseline + red & green test curves
+    c_train = "#4A55D2"  # Blue (shaded)
+    c_2024 = "#D95F5F"   # Red (line only)
+    c_2025 = "#5EA368"   # Green (line only)
 
-    # Top-second: AGDD_doy_126 vs DOY (concept & covariate shift)
-    ax1 = axes[0, 1]
-    if "AGDD_doy_126" in df.columns:
-        for lbl, m, c, alpha in [
-            ("Train 2017-23", tr_mask, "steelblue", 0.25),
-            ("Test 2024", df["Year"].values == 2024, "crimson", 0.55),
-            ("Test 2025", df["Year"].values == 2025, "darkorange", 0.55),
-        ]:
-            ax1.scatter(df.loc[m, "AGDD_doy_126"], df.loc[m, "DOY"], s=14, alpha=alpha, label=lbl, color=c)
-        ax1.set_title("Concept/Covariate Shift: AGDD (DOY 126) vs DOY")
-        ax1.set_xlabel("AGDD at DOY 126")
-        ax1.set_ylabel("Heading DOY")
-        ax1.legend(frameon=True)
-        ax1.grid(True, linestyle=":", alpha=0.6)
+    # Top-left: Target Heading DOY density shift
+    plot_shift_kde(
+        ax=axes[0, 0],
+        groups=[
+            ("Train 2017–23 (Blue)", df.loc[tr_mask, "DOY"].values, c_train, True),
+            ("Test 2024 (Red)", df.loc[te24_mask, "DOY"].values, c_2024, False),
+            ("Test 2025 (Green)", df.loc[te25_mask, "DOY"].values, c_2025, False),
+        ],
+        xlabel="Heading DOY (BBCH 51)",
+        title="Target DOY Distribution Shift",
+        show_legend=True,
+    )
 
-    for j in range(2, axes.shape[1]):
+    # Top-second: Key thermal covariate (AGDD at DOY 126) density shift
+    cov_col = "AGDD_doy_126" if "AGDD_doy_126" in df.columns else (check_cols[0] if check_cols else None)
+    if cov_col is not None:
+        plot_shift_kde(
+            ax=axes[0, 1],
+            groups=[
+                ("Train 2017–23 (Blue)", df.loc[tr_mask, cov_col].values, c_train, True),
+                ("Test 2024 (Red)", df.loc[te24_mask, cov_col].values, c_2024, False),
+                ("Test 2025 (Green)", df.loc[te25_mask, cov_col].values, c_2025, False),
+            ],
+            xlabel=f"{cov_col} (°C·d)",
+            title=f"Covariate Shift: {cov_col}",
+            show_legend=True,
+        )
+    else:
+        axes[0, 1].axis("off")
+
+    for j in range(2, ncols):
         axes[0, j].axis("off")
 
-    # Bottom row: 2D PCA of each FM embedding colored by Train vs 2024 vs 2025
-    for j, (name, Z, yrs) in enumerate(fm_pca_plots):
-        ax = axes[1, j]
-        for lbl, m, c, alpha in [
-            ("Train", np.isin(yrs, TRAIN_YEARS), "steelblue", 0.20),
-            ("2024", yrs == 2024, "crimson", 0.45),
-            ("2025", yrs == 2025, "darkorange", 0.45),
-        ]:
-            ax.scatter(Z[m, 0], Z[m, 1], s=10, alpha=alpha, label=lbl, color=c)
-        ax.set_title(f"{name} Embeddings PCA")
-        ax.set_xlabel("PC1")
-        ax.set_ylabel("PC2")
-        if j == 0:
-            ax.legend(frameon=True, markerscale=1.5)
-        ax.grid(True, linestyle=":", alpha=0.5)
+    # Bottom row: 1D PC1 density shift for each Foundation Model's embeddings
+    for j in range(ncols):
+        if j < n_fm:
+            name, pc1, var_pct, yrs = fm_pc1_plots[j]
+            plot_shift_kde(
+                ax=axes[1, j],
+                groups=[
+                    ("Train 2017–23 (Blue)", pc1[np.isin(yrs, TRAIN_YEARS)], c_train, True),
+                    ("Test 2024 (Red)", pc1[yrs == 2024], c_2024, False),
+                    ("Test 2025 (Green)", pc1[yrs == 2025], c_2025, False),
+                ],
+                xlabel=f"PC1 ({var_pct:.1f}% variance)",
+                title=f"{name} Embedding Shift (PC1)",
+                show_legend=(j == 0),
+            )
+        else:
+            axes[1, j].axis("off")
 
     out_path = Path("results/distribution_shift_diagnostics.png")
     out_path.parent.mkdir(parents=True, exist_ok=True)
     plt.tight_layout()
     plt.savefig(out_path, dpi=250, bbox_inches="tight")
     plt.close(fig)
-    print(f"\nSaved diagnostic plot to: {out_path.resolve()}")
+    print(f"\nSaved diagnostic KDE plot to: {out_path.resolve()}")
 
 
 if __name__ == "__main__":
