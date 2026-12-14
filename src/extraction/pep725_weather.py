@@ -11,9 +11,7 @@ import geopandas as gpd
 import numpy as np
 import pandas as pd
 
-# -----------------------------------------------------------------------------
 # 1. Crop Code & Common Name Lookup: (scientific_name, cult_season) -> (code, name)
-# -----------------------------------------------------------------------------
 crop_lookup: Dict[Tuple[str, int], Tuple[str, str]] = {
     # Barley
     ("Hordeum vulgare", 1): ("BARS", "Spring barley"),
@@ -43,9 +41,7 @@ crop_lookup: Dict[Tuple[str, int], Tuple[str, str]] = {
     ("Vicia faba", 0): ("FAB", "Faba bean"),
 }
 
-# -----------------------------------------------------------------------------
 # 2. Crop Base Temperature (T_base in °C) for GDD / AGDD Calculation
-# -----------------------------------------------------------------------------
 CROP_TBASE_MAP: Dict[str, float] = {
     "BAR": 0.0,
     "BARS": 0.0,

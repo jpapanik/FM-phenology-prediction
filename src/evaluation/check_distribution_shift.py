@@ -122,9 +122,7 @@ def main() -> None:
     te24_mask = (df["Year"].values == 2024)
     te25_mask = (df["Year"].values == 2025)
 
-    # ------------------------------------------------------------------
     # 1. TARGET (DOY) SHIFT & OUTLIERS
-    # ------------------------------------------------------------------
     print("\n================ 1. TARGET (DOY) SUMMARY BY YEAR ================")
     yr_stats = df.groupby("Year")["DOY"].agg(
         N="count",
@@ -156,9 +154,7 @@ def main() -> None:
         print(f"\nExtreme DOY outliers (<90 or >175): {len(outliers)} rows")
         print(outliers.to_string(index=False))
 
-    # ------------------------------------------------------------------
     # 2. SPATIAL / STATION SHIFT
-    # ------------------------------------------------------------------
     print("\n================ 2. SPATIAL / STATION SHIFT ================")
     st_all = get_station_ids(df)
     st_tr, st_te = set(st_all[tr_mask]), set(st_all[te_mask])
@@ -173,9 +169,7 @@ def main() -> None:
         ks = ks_2samp(a, b)
         print(f"  {col:10s}: Train={a.mean():.3f} | Test={b.mean():.3f} | KS={ks.statistic:.3f} (p={ks.pvalue:.2e})")
 
-    # ------------------------------------------------------------------
     # 3. KEY COVARIATE SHIFT (WEATHER & NDVI) + CONCEPT SHIFT
-    # ------------------------------------------------------------------
     print("\n================ 3. WEATHER/NDVI COVARIATE & CONCEPT SHIFT ================")
     check_cols = [
         c for c in ["AGDD_doy_90", "AGDD_doy_112", "AGDD_doy_126", "AGDD_doy_140",
@@ -205,9 +199,7 @@ def main() -> None:
             r = np.corrcoef(x[valid], y[valid])[0, 1]
             print(f"  {label}: slope={slope:+.4f} d/GDD | intercept={intercept:.2f} | r={r:+.3f} (excl. extreme DOY)")
 
-    # ------------------------------------------------------------------
     # 4. ADVERSARIAL VALIDATION (MULTIVARIATE SHIFT ACROSS FEATURE BLOCKS)
-    # ------------------------------------------------------------------
     print("\n================ 4. ADVERSARIAL VALIDATION (ROC-AUC: Train vs Test) ================")
     print("  (0.50 = no shift | 0.65-0.80 = moderate shift | >0.85 = strong shift)")
 
@@ -247,9 +239,7 @@ def main() -> None:
         var_pct = float(pca.explained_variance_ratio_[0] * 100.0)
         fm_pc1_plots.append((prefix.upper(), pc1, var_pct, df_fm["Year"].values))
 
-    # ------------------------------------------------------------------
     # 5. DIAGNOSTIC KDE DENSITY FIGURE (TRAIN VS 2024 VS 2025)
-    # ------------------------------------------------------------------
     n_fm = len(fm_pc1_plots)
     ncols = max(2, n_fm)
     fig, axes = plt.subplots(2, ncols, figsize=(5.2 * ncols, 8.2))

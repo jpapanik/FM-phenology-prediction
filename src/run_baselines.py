@@ -84,9 +84,7 @@ def _build_reduced_env_df(
 
 @hydra.main(version_base=None, config_path="../configs", config_name="config")
 def main(cfg: DictConfig) -> None:
-    # ------------------------------------------------------------------
     # 1. Load, align across FMs, and apply Tukey DOY typo filtering
-    # ------------------------------------------------------------------
     study_dir = Path(cfg.data_root) / cfg.dataset.folder
     csv_path = study_dir / cfg.dataset.baseline_file
     alignment_refs = _build_alignment_refs(cfg, study_dir)
@@ -105,9 +103,7 @@ def main(cfg: DictConfig) -> None:
         doy_iqr_ref_years=doy_iqr_ref_years,
     )
 
-    # ------------------------------------------------------------------
     # 2. Build B1-B5 baseline feature subsets (unreduced vs. reduced)
-    # ------------------------------------------------------------------
     feat_mode = cfg.features.name
     if feat_mode == "unreduced":
         df_model = df
@@ -143,9 +139,7 @@ def main(cfg: DictConfig) -> None:
             "Expected 'unreduced' or 'reduced'."
         )
 
-    # ------------------------------------------------------------------
     # 3. Run CV & hyperparameter tuning (LOYOCV or Nested LOYOCV)
-    # ------------------------------------------------------------------
     all_station_ids = get_station_ids(df_model)
     cfg_cv_years = list(cfg.cv.cv_years) if cfg.cv.get("cv_years") else None
     cfg_test_years = list(cfg.cv.test_years) if cfg.cv.get("test_years") else None
@@ -191,9 +185,7 @@ def main(cfg: DictConfig) -> None:
     else:
         eval_station_ids = all_station_ids
 
-    # ------------------------------------------------------------------
     # 4. Print console metrics and save CSVs + scatter plot
-    # ------------------------------------------------------------------
     model_entries = [(k, labels[k], preds_dict[k]) for k in feature_sets]
     print(
         f"\n=== BASELINES BENCHMARK ({cfg.dataset.display_name} | "

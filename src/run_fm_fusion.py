@@ -93,9 +93,7 @@ def main(cfg: DictConfig) -> None:
             "Specify an embedding config, e.g., `embedding=olmoearth` or `embedding=presto`."
         )
 
-    # ------------------------------------------------------------------
     # 1. Load FM dataset (CSV or Parquet), align rows, and filter typos
-    # ------------------------------------------------------------------
     study_dir = Path(cfg.data_root) / cfg.dataset.folder
     csv_path = study_dir / cfg.embedding.file
     alignment_refs = _build_alignment_refs(cfg, study_dir)
@@ -121,12 +119,10 @@ def main(cfg: DictConfig) -> None:
     cfg_test_years = list(cfg.cv.test_years) if cfg.cv.get("test_years") else None
     n_jobs = int(cfg.model.get("n_jobs", -1))
 
-    # ------------------------------------------------------------------
     # 2A. PCA-compressed FM embedding modes
     #     - pca_unreduced:           PCA(FM) + 365-day daily GDD/AGDD/NDVI
     #     - pca_reduced:             PCA(FM) + 12m GDD + Dom AGDD + TIMESAT NDVI
     #     - pca_red_timesat_monthly: Per-month PCA(FM) + reduced env (monthly experiments)
-    # ------------------------------------------------------------------
     if feat_mode in ("pca_unreduced", "pca_reduced", "pca_red_timesat_monthly"):
         pca_mode = str(cfg.features.get("pca_mode", "global"))
 
@@ -200,11 +196,9 @@ def main(cfg: DictConfig) -> None:
                 pca_mode=pca_mode,
             )
 
-    # ------------------------------------------------------------------
     # 2B. Full (non-PCA) FM embedding modes
     #     - unreduced: Full FM + 365-day daily GDD/AGDD/NDVI
     #     - reduced:   Full FM + 12m GDD + Dom AGDD + TIMESAT NDVI
-    # ------------------------------------------------------------------
     elif feat_mode in ("unreduced", "reduced"):
         if feat_mode == "unreduced":
             df_eval = df
@@ -266,9 +260,7 @@ def main(cfg: DictConfig) -> None:
             "Expected one of: unreduced, reduced, pca_unreduced, pca_reduced, pca_red_timesat_monthly."
         )
 
-    # ------------------------------------------------------------------
     # 3. Station climatology & station-ID alignment for R2 decomposition
-    # ------------------------------------------------------------------
     if cfg.cv.name == "nested_loyocv":
         station_climatology = None
     elif cfg_cv_years is not None and cfg_test_years is not None:
@@ -286,9 +278,7 @@ def main(cfg: DictConfig) -> None:
     else:
         eval_station_ids = all_station_ids
 
-    # ------------------------------------------------------------------
     # 4. Print console summary and save CSVs + scatter grid
-    # ------------------------------------------------------------------
     model_entries = [(k, labels[k], preds_dict[k]) for k in labels]
     print(
         f"\n=== {emb_upper} FUSION BENCHMARK ({cfg.dataset.display_name} | "
