@@ -60,6 +60,7 @@ def plot_shift_kde(
     xlabel: str,
     title: str,
     show_legend: bool = True,
+    legend_loc: str = "upper right",
 ) -> None:
     """
     Plot smooth 1D KDE curves comparing distribution shift across splits:
@@ -103,7 +104,7 @@ def plot_shift_kde(
     ax.set_title(title, fontsize=11, pad=8)
 
     if show_legend:
-        ax.legend(loc="upper right", frameon=True, framealpha=0.9, fontsize=8.5)
+        ax.legend(loc=legend_loc, frameon=True, framealpha=0.9, fontsize=8.5)
 
 
 def main() -> None:
@@ -112,6 +113,8 @@ def main() -> None:
         embedding_prefix=None,
         alignment_refs=ALIGNMENT_REFS,
         strict_alignment=False,
+        doy_iqr_multiplier=4.0,
+        doy_iqr_ref_years=None,
     )
     df["Split"] = np.where(df["Year"].isin(TEST_YEARS), "Test (2024-25)", "Train (2017-23)")
     tr_mask = df["Year"].isin(TRAIN_YEARS).values
@@ -229,6 +232,8 @@ def main() -> None:
             embedding_prefix=prefix,
             alignment_refs=ALIGNMENT_REFS,
             strict_alignment=False,
+            doy_iqr_multiplier=4.0,
+            doy_iqr_ref_years=None,
         )
         tr_fm = df_fm["Year"].isin(TRAIN_YEARS).values
         te_fm = df_fm["Year"].isin(TEST_YEARS).values
@@ -301,6 +306,7 @@ def main() -> None:
                 xlabel=f"PC1 ({var_pct:.1f}% variance)",
                 title=f"{name} Embedding Shift (PC1)",
                 show_legend=(j == 0),
+                legend_loc="upper left" if j == 0 else "upper right"
             )
         else:
             axes[1, j].axis("off")
