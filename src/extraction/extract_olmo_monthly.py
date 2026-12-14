@@ -1,11 +1,13 @@
 """CLI for OlmoEarth v1.3 sub-annual/monthly chip download (Stage 1) and GPU inference (Stage 2).
 
 Typical workflow:
-  1) Download 12-month 32x32 GEE chips once (can run in your base env.yml or env_olmo.yml):
-       python -m src.extraction.extract_olmo_monthly --download --limit 50
-       python -m src.extraction.extract_olmo_monthly --download --overwrite
-  2) Encode any temporal windows (on an Anunna GPU node) (in env_olmo.yml):
-       python -m src.extraction.extract_olmo_monthly --encode --windows jan_dec jan_mar jan_apr jan_may jan_jun
+  1) Download 12-month 32x32 GEE chips once (can run in phenology-fm or phenology-olmo):
+       python -u -m src.extraction.extract_olmo_monthly --download --limit 50
+       python -u -m src.extraction.extract_olmo_monthly --download --workers 16 --overwrite
+  2) Encode monthly and/or expanding-window Parquets (in phenology-olmo):
+       python -u -m src.extraction.extract_olmo_monthly --encode --mode both --batch-size 32
+       # Optional subset smoke test (e.g., Jan & Apr only):
+       python -u -m src.extraction.extract_olmo_monthly --encode --mode both --months 1,4 --batch-size 8
 """
 
 import argparse
