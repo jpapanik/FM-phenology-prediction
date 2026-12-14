@@ -1,0 +1,4 @@
+name: olmoearth_monthly
+prefix: olmo
+file: curated_for_modeling_with_olmo_monthly_embeddings.parquet
+dim: 1536
