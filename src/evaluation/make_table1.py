@@ -11,9 +11,7 @@ import matplotlib.pyplot as plt
 from matplotlib.patches import Rectangle
 import pandas as pd
 
-# =============================================================================
-# 1. CONFIG — Wired to your results layout & r2_decomposition_*.csv
-# =============================================================================
+# 1. CONFIG
 RESULTS_ROOT = Path("results/germany_barw_bbch51_2017-01-01_2025-12-31")
 OUT_DIR = RESULTS_ROOT / "comparison_tables" / "table1_2x2_matrix"
 IMAGE_EXT = "png"  
@@ -76,9 +74,7 @@ C_TEXT = "#111827"
 C_TEXT_MUTED = "#4b5563"
 
 
-# =============================================================================
 # 2. DATA LOADING
-# =============================================================================
 def find_r2_decomp_csv(
     root: Path, cv_prefix: str, folder_suffix: str, model: str, feat_mode: str
 ) -> Optional[Path]:
@@ -117,9 +113,7 @@ def load_panel_data(cv_prefix: str, model: str, metric_col: str) -> Dict[str, Di
     return data
 
 
-# =============================================================================
 # 3. STYLED MATPLOTLIB TABLE RENDERER
-# =============================================================================
 def is_improved(val: float, ref: float, higher_is_better: bool) -> bool:
     return (val > ref) if higher_is_better else (val < ref)
 
@@ -362,6 +356,8 @@ def render_table1_image(cv_prefix: str, cv_label: str, metric_spec: dict, out_pa
 
 
 def main() -> None:
+    global RESULTS_ROOT, OUT_DIR
+
     parser = argparse.ArgumentParser(description="Render Table 1 styled PNG/JPG comparison tables.")
     parser.add_argument(
         "--cv",
@@ -369,7 +365,24 @@ def main() -> None:
         default="NESTED_LOYOCV",
         help="CV scheme prefix (default: NESTED_LOYOCV).",
     )
+    parser.add_argument(
+        "--results-root",
+        type=Path,
+        default=RESULTS_ROOT,
+        help="Path to results root (e.g., results_2023_2024) or dataset subfolder.",
+    )
+    parser.add_argument(
+        "--dataset",
+        type=str,
+        default="germany_barw_bbch51_2017-01-01_2025-12-31",
+        help="Dataset subfolder name inside --results-root.",
+    )
     args = parser.parse_args()
+
+    dataset_subdir = args.results_root / args.dataset
+    RESULTS_ROOT = dataset_subdir if dataset_subdir.is_dir() else args.results_root
+    OUT_DIR = RESULTS_ROOT / "comparison_tables" / "table1_2x2_matrix"
+
     cv_label = "Nested LOYOCV" if args.cv == "NESTED_LOYOCV" else "LOYOCV"
     tag = args.cv.lower()
 
@@ -379,6 +392,7 @@ def main() -> None:
     for metric_spec in METRIC_SPECS:
         out_file = cv_out_dir / f"table1_{tag}_{metric_spec['key']}.{IMAGE_EXT}"
         render_table1_image(args.cv, cv_label, metric_spec, out_file)
+
 
 if __name__ == "__main__":
     main()

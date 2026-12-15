@@ -348,6 +348,7 @@ def render_table3_image(cv_prefix: str, cv_label: str, feat_mode: str, metric_sp
 
 
 def main() -> None:
+    global RESULTS_ROOT, OUT_DIR
     parser = argparse.ArgumentParser(description="Render Table 3 styled Modality Fusion Ablation images.")
     parser.add_argument(
         "--cv",
@@ -361,10 +362,26 @@ def main() -> None:
         default="all",
         help="Feature mode to render, or 'all' for all four modes (default: all).",
     )
+    parser.add_argument(
+        "--results-root",
+        type=Path,
+        default=RESULTS_ROOT,
+        help="Path to results root (e.g., results_2023_2024) or dataset subfolder.",
+    )
+    parser.add_argument(
+        "--dataset",
+        type=str,
+        default="germany_barw_bbch51_2017-01-01_2025-12-31",
+        help="Dataset subfolder name inside --results-root.",
+    )
     args = parser.parse_args()
+        
+    dataset_subdir = args.results_root / args.dataset
+    RESULTS_ROOT = dataset_subdir if dataset_subdir.is_dir() else args.results_root
+    OUT_DIR = RESULTS_ROOT / "comparison_tables" / "table3_modality_ablation"
 
     cv_label = "Nested LOYOCV" if args.cv == "NESTED_LOYOCV" else "LOYOCV"
-    tag = args.cv.lower()
+    tag = args.cv.lower()   
     modes_to_run = list(MODE_META.keys()) if args.mode == "all" else [args.mode]
 
     cv_out_dir = OUT_DIR / tag

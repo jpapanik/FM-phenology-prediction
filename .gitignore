@@ -36,7 +36,7 @@ htmlcov/
 logs/
 outputs/
 multirun/
-results/
+results*/
 
 # Raw & curated datasets (PEP725 licensing, AgERA5, Sentinel-2, embeddings)
 data/
