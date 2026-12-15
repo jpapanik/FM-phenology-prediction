@@ -10,6 +10,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.patches import Rectangle
 import pandas as pd
+import re
 
 # 1. CONFIG
 RESULTS_ROOT = Path("results/germany_barw_bbch51_2017-01-01_2025-12-31")
@@ -354,6 +355,66 @@ def render_table1_image(cv_prefix: str, cv_label: str, metric_spec: dict, out_pa
     plt.close(fig)
     print(f"Saved: {out_path}")
 
+# Get years sorted & as strings
+def _format_year_range(years: List[int]) -> str:
+    if not years:
+        return ""
+    ys = sorted(set(int(y) for y in years))
+    if len(ys) == 1:
+        return str(ys[0])
+    if ys == list(range(ys[0], ys[-1] + 1)):
+        return f"{ys[0]}\u2013{ys[-1]}"
+    return ", ".join(str(y) for y in ys)
+
+
+def build_cv_label(
+    results_root: Path,
+    cv_prefix: str,
+    cv_years_arg: Optional[str] = None,
+    test_years_arg: Optional[str] = None,
+) -> str:
+    """Build title CV label with auto-detected (or CLI-overridden) CV and test years."""
+    detected_test_years: List[int] = []
+    for per_yr_csv in sorted(results_root.glob(f"{cv_prefix}_*/*/r2_per_year_*.csv")):
+        try:
+            df_yr = pd.read_csv(per_yr_csv, sep=";")
+            yr_col = "Test_Year" if "Test_Year" in df_yr.columns else ("Year" if "Year" in df_yr.columns else None)
+            if yr_col is not None and not df_yr[yr_col].dropna().empty:
+                detected_test_years = sorted(df_yr[yr_col].dropna().astype(int).unique().tolist())
+                break
+        except Exception:
+            continue
+
+    m = re.search(r"(\d{4})-\d{2}-\d{2}", results_root.name)
+    dataset_start_year = int(m.group(1)) if m else None
+
+    if cv_prefix == "NESTED_LOYOCV":
+        yr_str = (
+            (test_years_arg or cv_years_arg).replace("-", "\u2013")
+            if (test_years_arg or cv_years_arg)
+            else _format_year_range(detected_test_years)
+        )
+        return f"Nested LOYOCV ({yr_str})" if yr_str else "Nested LOYOCV"
+
+    test_str = (
+        test_years_arg.replace("-", "\u2013")
+        if test_years_arg
+        else _format_year_range(detected_test_years)
+    )
+    if cv_years_arg:
+        cv_str = cv_years_arg.replace("-", "\u2013")
+    elif dataset_start_year is not None and detected_test_years and dataset_start_year < min(detected_test_years):
+        cv_str = f"{dataset_start_year}\u2013{min(detected_test_years) - 1}"
+    else:
+        cv_str = ""
+
+    parts = []
+    if cv_str:
+        parts.append(f"CV: {cv_str}")
+    if test_str:
+        parts.append(f"Test: {test_str}")
+    return f"LOYOCV ({' | '.join(parts)})" if parts else "LOYOCV"
+
 
 def main() -> None:
     global RESULTS_ROOT, OUT_DIR
@@ -377,13 +438,25 @@ def main() -> None:
         default="germany_barw_bbch51_2017-01-01_2025-12-31",
         help="Dataset subfolder name inside --results-root.",
     )
+    parser.add_argument(
+        "--cv-years",
+        type=str,
+        default=None,
+        help="Optional CV/train year label override (e.g., '2017-2022'). Auto-detected if omitted.",
+    )
+    parser.add_argument(
+        "--test-years",
+        type=str,
+        default=None,
+        help="Optional test year label override (e.g., '2023-2024'). Auto-detected if omitted.",
+    )
     args = parser.parse_args()
 
     dataset_subdir = args.results_root / args.dataset
     RESULTS_ROOT = dataset_subdir if dataset_subdir.is_dir() else args.results_root
     OUT_DIR = RESULTS_ROOT / "comparison_tables" / "table1_2x2_matrix"
 
-    cv_label = "Nested LOYOCV" if args.cv == "NESTED_LOYOCV" else "LOYOCV"
+    cv_label = build_cv_label(RESULTS_ROOT, args.cv, args.cv_years, args.test_years)
     tag = args.cv.lower()
 
     cv_out_dir = OUT_DIR / tag
