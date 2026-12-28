@@ -1,7 +1,7 @@
 """Stage 2 (Phase 4): Offline TESSERA v1.1 encoding for monthly & expanding temporal windows.
 
 Reads yearly raw pixel stacks from:
-    data/tessera_raw_cache_mpc/raw_<YEAR>.npz
+    data/tessera_raw_cache_gee_<dataset_tag>/raw_<YEAR>.npz
 
 Writes Parquet files matching the PRESTO & OlmoEarth schema into --study-folder:
     curated_for_modeling_with_tessera_monthly_embeddings.parquet    (tessera_m01_0..127 .. m12)
@@ -14,6 +14,7 @@ from collections import defaultdict
 from datetime import date
 from pathlib import Path
 import time
+import re
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -27,8 +28,8 @@ from src.extraction._tessera_v11_models.ssl_model import MultimodalBTInferenceMo
 # 1. OFFICIAL TESSERA v1.1 CONSTANTS (ucam-eo/tessera branch v1.1)
 DEFAULT_STUDY_FOLDER = Path("modeling_data/germany_barw_bbch51_2017-01-01_2025-12-31")
 # Note: Defaults target MPC; pass --cache-dir data/tessera_raw_cache_gee --ckpt checkpoints/tessera_v1_1_aws_encoder.pt --source aws for the GEE cache
-DEFAULT_CACHE_DIR = Path("data/tessera_raw_cache_mpc")
-DEFAULT_CKPT_PATH = Path("checkpoints/tessera_v1_1_mpc_encoder.pt")
+DEFAULT_CACHE_ROOT = Path("data")
+DEFAULT_CKPT_PATH = Path("checkpoints/tessera_v1_1_aws_encoder.pt")
 
 # Valid Sentinel-2 SCL classes: Vegetation(4), Bare(5), Water(6), Unclass(7), Cirrus(10), Snow(11)
 SCL_VALID_CLASSES = np.array([4, 5, 6, 7, 10, 11], dtype=np.uint8)
@@ -315,12 +316,17 @@ def _parse_months_arg(months_arg: Optional[str]) -> List[int]:
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Stage 2 (Phase 4): Encode cached MPC raw pixels into TESSERA monthly & expanding Parquets."
+        description="Stage 2 (Phase 4): Encode cached GEE raw pixels into TESSERA monthly & expanding Parquets."
     )
     parser.add_argument("--study-folder", type=Path, default=DEFAULT_STUDY_FOLDER)
-    parser.add_argument("--cache-dir", type=Path, default=DEFAULT_CACHE_DIR)
+    parser.add_argument(
+        "--cache-dir",
+        type=Path,
+        default=None,
+        help="Raw .npz cache folder. Default: auto-derived as data/tessera_raw_cache_gee_<dataset_tag>.",
+    )
     parser.add_argument("--ckpt", type=Path, default=DEFAULT_CKPT_PATH)
-    parser.add_argument("--source", choices=["mpc", "aws"], default="mpc")
+    parser.add_argument("--source", choices=["mpc", "aws"], default="aws")
     parser.add_argument("--mode", choices=["monthly", "expanding", "both"], default="both")
     parser.add_argument(
         "--months",
@@ -335,6 +341,15 @@ def main() -> None:
         help="Leave embedding as NaN if a window has 0 valid S2 pixels (default: encode using S1 + zeroed S2).",
     )
     args = parser.parse_args()
+
+    if args.cache_dir is None:
+        dataset_tag = re.sub(r"_\d{4}-\d{2}-\d{2}_\d{4}-\d{2}-\d{2}$", "", args.study_folder.name)
+        args.cache_dir = DEFAULT_CACHE_ROOT / f"tessera_raw_cache_gee_{dataset_tag}"
+
+    print(f"Study folder: {args.study_folder}")
+    print(f"Cache dir   : {args.cache_dir}")
+    print(f"Checkpoint  : {args.ckpt} (source={args.source})")
+
 
     # Load base modeling table and keep rows from 2017 onward (matching cached satellite coverage)
     csv_path = args.study_folder / "curated_for_modeling.csv"

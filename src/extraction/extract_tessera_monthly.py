@@ -10,6 +10,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
 import time
+import re
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -486,8 +487,10 @@ def main() -> None:
         raise ValueError(f"No matching years found for --years={args.years}. Available: {available_years}")
 
     # Isolate smoke-test outputs in a separate directory so they never overwrite full-run caches
-    cache_folder = "tessera_raw_cache_gee_smoke" if args.limit_stations else "tessera_raw_cache_gee"
-    cache_dir = args.save_root / cache_folder
+    dataset_tag = re.sub(r"_\d{4}-\d{2}-\d{2}_\d{4}-\d{2}-\d{2}$", "", args.dataset)
+    base_folder = "tessera_raw_cache_gee_smoke" if args.limit_stations else "tessera_raw_cache_gee"
+    cache_dir = args.save_root / f"{base_folder}_{dataset_tag}"
+
 
     print(f"Dataset CSV : {csv_path}")
     print(f"Cache dir   : {cache_dir}")
