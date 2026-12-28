@@ -20,22 +20,25 @@ import numpy as np
 import pandas as pd
 import torch
 
+# Import build_dim_reducer directly from ssl_model.py to avoid builder.py's unused tessera_embeddings import
 from src.extraction._tessera_v11_models.modules import V11TransformerEncoder
 from src.extraction._tessera_v11_models.ssl_model import MultimodalBTInferenceModel, build_dim_reducer
 
-
-# =============================================================================
 # 1. OFFICIAL TESSERA v1.1 CONSTANTS (ucam-eo/tessera branch v1.1)
-# =============================================================================
 DEFAULT_STUDY_FOLDER = Path("modeling_data/germany_barw_bbch51_2017-01-01_2025-12-31")
+# Note: Defaults target MPC; pass --cache-dir data/tessera_raw_cache_gee --ckpt checkpoints/tessera_v1_1_aws_encoder.pt --source aws for the GEE cache
 DEFAULT_CACHE_DIR = Path("data/tessera_raw_cache_mpc")
 DEFAULT_CKPT_PATH = Path("checkpoints/tessera_v1_1_mpc_encoder.pt")
 
+# Valid Sentinel-2 SCL classes: Vegetation(4), Bare(5), Water(6), Unclass(7), Cirrus(10), Snow(11)
 SCL_VALID_CLASSES = np.array([4, 5, 6, 7, 10, 11], dtype=np.uint8)
+# Multiples of 8 from 8..256 matching TESSERA v1.1's fixed sequence-length buckets
 NUM_OBS_BUCKETS = tuple(range(8, 257, 8))
 EMBED_DIM = 128
+# Self-supervised / training-only layer prefixes stripped before loading into the inference model
 TRAINING_ONLY_PREFIXES = ("projector", "prediction_head", "head", "classifier")
 
+# Provider-specific channel means and stds; must match the checkpoint being loaded ('mpc' vs 'aws')
 NORM_STATS = {
     "mpc": {
         "s2_mean": np.array(
@@ -71,15 +74,13 @@ NORM_STATS = {
     },
 }
 
-
-# =============================================================================
 # 2. MODEL LOADING & PREPROCESSING HELPERS
-# =============================================================================
 def load_v11_model(ckpt_path: Path, device: torch.device) -> MultimodalBTInferenceModel:
     """Build exact TESSERA v1.1 dual-Transformer architecture and load weights."""
     if not ckpt_path.exists():
         raise FileNotFoundError(f"TESSERA checkpoint not found: {ckpt_path}")
 
+    # Instantiate separate Transformer encoders for Sentinel-2 (10 bands) and Sentinel-1 (2 pols)
     s2_backbone = V11TransformerEncoder(
         band_num=10, latent_dim=192, nhead=4, num_encoder_layers=4,
         dim_feedforward=2048, dropout=0.1, max_seq_len=256,
@@ -96,10 +97,12 @@ def load_v11_model(ckpt_path: Path, device: torch.device) -> MultimodalBTInferen
         fusion_method="concat",
     )
 
+    # Load weights onto CPU first so checkpoint inspection works regardless of GPU availability
     ckpt = torch.load(str(ckpt_path), map_location="cpu", weights_only=False)
     state_key = "model_state" if "model_state" in ckpt else "model_state_dict"
     raw_state = ckpt[state_key]
 
+    # Strip torch.compile wrapper prefix ('_orig_mod.') and discard training-only projection/classifier heads
     cleaned = {}
     dropped = 0
     for k, v in raw_state.items():
@@ -110,6 +113,7 @@ def load_v11_model(ckpt_path: Path, device: torch.device) -> MultimodalBTInferen
             continue
         cleaned[k] = v
 
+    # Require an exact architectural match after stripping training-only keys
     missing, unexpected = model.load_state_dict(cleaned, strict=False)
     print(
         f"Loaded {ckpt_path.name} on {device} | kept={len(cleaned)}, "
@@ -118,6 +122,7 @@ def load_v11_model(ckpt_path: Path, device: torch.device) -> MultimodalBTInferen
     if missing or unexpected:
         raise RuntimeError(f"Checkpoint mismatch! missing={missing[:5]}, unexpected={unexpected[:5]}")
 
+    # Freeze parameters and zero all TransformerEncoderLayer dropouts for deterministic SDPA inference
     for p in model.parameters():
         p.requires_grad = False
     for mod in model.modules():
@@ -135,6 +140,7 @@ def pick_bucket_size(n_obs: int) -> int:
     for b in NUM_OBS_BUCKETS:
         if n_obs <= b:
             return b
+    # Cap sequences longer than max bucket (256) down to 256
     return NUM_OBS_BUCKETS[-1]
 
 
@@ -142,6 +148,7 @@ def build_resample_indices(n_obs: int, target_len: int) -> np.ndarray:
     """Deterministic midpoint resampling matching TESSERA v1.1 inference."""
     if n_obs == target_len:
         return np.arange(n_obs, dtype=np.int64)
+    # Partition [0, n_obs] into target_len equal bins and sample the index at each bin's midpoint
     edges = np.linspace(0.0, float(n_obs), target_len + 1)
     midpoints = (edges[:-1] + edges[1:]) * 0.5
     return np.clip(np.floor(midpoints).astype(np.int64), 0, n_obs - 1)
@@ -152,6 +159,7 @@ def s1_linear_to_i16_db(vv_vh: np.ndarray) -> np.ndarray:
     out = np.zeros_like(vv_vh, dtype=np.int16)
     valid = np.isfinite(vv_vh) & (vv_vh > 0.0)
     if np.any(valid):
+        # Match TESSERA v1.1 quantization: (20*log10(linear) + 50) * 200 clamped to int16 [0, 32767]
         scaled = (20.0 * np.log10(vv_vh[valid]) + 50.0) * 200.0
         out[valid] = np.clip(scaled, 0.0, 32767.0).astype(np.int16)
     return out
@@ -159,6 +167,7 @@ def s1_linear_to_i16_db(vv_vh: np.ndarray) -> np.ndarray:
 
 def month_doy_bounds(year: int, start_month: int, end_month: int) -> Tuple[int, int]:
     """Return inclusive (start_doy, end_doy) for calendar months [start_month..end_month]."""
+    # Handles leap years automatically via datetime.date and calendar.monthrange
     d_start = date(year, start_month, 1).timetuple().tm_yday
     last_day = calendar.monthrange(year, end_month)[1]
     d_end = date(year, end_month, last_day).timetuple().tm_yday
@@ -175,6 +184,7 @@ def build_station_window_arrays(
 ) -> Tuple[Optional[np.ndarray], Optional[np.ndarray], int, int]:
     """Slice one station to [doy_lo, doy_hi] and build normalized (T_s2, 11) and (T_s1, 3) arrays."""
     # --- Sentinel-2 ---
+    # Slice station's CSR segment, then filter by temporal window and valid SCL classes
     s0, s1 = int(npz_data["s2_offsets"][st_idx]), int(npz_data["s2_offsets"][st_idx + 1])
     doy_s2_all = npz_data["s2_doy"][s0:s1]
     scl_all = npz_data["s2_scl"][s0:s1]
@@ -183,6 +193,8 @@ def build_station_window_arrays(
     bands = npz_data["s2_bands"][s0:s1][s2_mask].astype(np.float32, copy=True)
     doy_s2 = doy_s2_all[s2_mask].astype(np.float32)
 
+    # For unharmonized MPC scenes with ESA baseline >= 4.0, remove the +1000 BOA reflectance offset
+    # (GEE S2_SR_HARMONIZED stores baseline=0.0 so it is skipped even if source == 'mpc')
     if source == "mpc" and len(bands) > 0:
         baseline = npz_data["s2_baseline"][s0:s1][s2_mask]
         owed = baseline >= 4.0
@@ -192,6 +204,7 @@ def build_station_window_arrays(
             bands[owed] = sub
 
     # --- Sentinel-1 (per-orbit scaling & normalization BEFORE concatenation) ---
+    # Process ascending orbit with ascending-specific mean/std
     a0, a1 = int(npz_data["s1_asc_offsets"][st_idx]), int(npz_data["s1_asc_offsets"][st_idx + 1])
     a_doy_all = npz_data["s1_asc_doy"][a0:a1]
     a_mask = (a_doy_all >= doy_lo) & (a_doy_all <= doy_hi)
@@ -200,6 +213,7 @@ def build_station_window_arrays(
     asc_norm = (asc_i16[asc_valid].astype(np.float32) - stats["s1a_mean"]) / (stats["s1a_std"] + 1e-9)
     asc_doy = a_doy_all[a_mask][asc_valid].astype(np.float32)
 
+    # Process descending orbit with descending-specific mean/std
     d0, d1 = int(npz_data["s1_desc_offsets"][st_idx]), int(npz_data["s1_desc_offsets"][st_idx + 1])
     d_doy_all = npz_data["s1_desc_doy"][d0:d1]
     d_mask = (d_doy_all >= doy_lo) & (d_doy_all <= doy_hi)
@@ -208,6 +222,7 @@ def build_station_window_arrays(
     desc_norm = (desc_i16[desc_valid].astype(np.float32) - stats["s1d_mean"]) / (stats["s1d_std"] + 1e-9)
     desc_doy = d_doy_all[d_mask][desc_valid].astype(np.float32)
 
+    # Merge normalized ascending and descending streams into a single Sentinel-1 sequence
     merged_s1 = np.concatenate([asc_norm, desc_norm], axis=0)
     merged_s1_doy = np.concatenate([asc_doy, desc_doy], axis=0)
 
@@ -216,6 +231,7 @@ def build_station_window_arrays(
     if n_s2 == 0 and n_s1 == 0:
         return None, None, 0, 0
 
+    # Resample and standardize S2 into (T_s2, 11): 10 normalized bands + raw DOY channel
     t_s2 = pick_bucket_size(n_s2)
     s2_arr = np.zeros((t_s2, 11), dtype=np.float32)
     if n_s2 > 0:
@@ -223,6 +239,7 @@ def build_station_window_arrays(
         s2_arr[:, :10] = (bands[idx_s2] - stats["s2_mean"]) / (stats["s2_std"] + 1e-9)
         s2_arr[:, 10] = doy_s2[idx_s2]
 
+    # Resample S1 into (T_s1, 3): 2 normalized VV/VH channels + raw DOY channel
     t_s1 = pick_bucket_size(n_s1)
     s1_arr = np.zeros((t_s1, 3), dtype=np.float32)
     if n_s1 > 0:
@@ -233,9 +250,7 @@ def build_station_window_arrays(
     return s2_arr, s1_arr, n_s2, n_s1
 
 
-# =============================================================================
 # 3. BUCKET-BATCHED WINDOW ENCODING
-# =============================================================================
 @torch.no_grad()
 def encode_year_window(
     model: MultimodalBTInferenceModel,
@@ -254,6 +269,7 @@ def encode_year_window(
     out_embs = np.full((n_stations, EMBED_DIM), np.nan, dtype=np.float32)
     doy_lo, doy_hi = month_doy_bounds(year, start_month, end_month)
 
+    # Group stations sharing the exact same (T_s2, T_s1) bucket pair so they stack cleanly into batches
     buckets: Dict[Tuple[int, int], List[Tuple[int, np.ndarray, np.ndarray]]] = defaultdict(list)
     counts = {"valid": 0, "no_s2": 0, "no_s1": 0, "no_both": 0}
 
@@ -261,11 +277,13 @@ def encode_year_window(
         s2_arr, s1_arr, n_s2, n_s1 = build_station_window_arrays(
             npz_data, i, doy_lo, doy_hi, stats, source
         )
+        # Skip stations missing both sensors (embedding remains NaN)
         if n_s2 == 0 and n_s1 == 0:
             counts["no_both"] += 1
             continue
         if n_s2 == 0:
             counts["no_s2"] += 1
+            # Optionally leave cloud-blanked windows as NaN rather than encoding S1-only
             if nan_if_no_s2:
                 continue
         if n_s1 == 0:
@@ -273,6 +291,7 @@ def encode_year_window(
 
         buckets[(s2_arr.shape[0], s1_arr.shape[0])].append((i, s2_arr, s1_arr))
 
+    # Run batched forward passes per (T_s2, T_s1) bucket shape and scatter embeddings back to station indices
     for (_, _), items in buckets.items():
         for start in range(0, len(items), batch_size):
             chunk = items[start : start + batch_size]
@@ -280,16 +299,14 @@ def encode_year_window(
             s2_b = torch.from_numpy(np.stack([c[1] for c in chunk], axis=0)).to(device)
             s1_b = torch.from_numpy(np.stack([c[2] for c in chunk], axis=0)).to(device)
 
+            # Slice first 128 dims of the 192-d representation output to match standard TESSERA embeddings
             preds = model(s2_b, s1_b)[:, :EMBED_DIM].detach().cpu().numpy().astype(np.float32)
             out_embs[idxs] = preds
             counts["valid"] += len(idxs)
 
     return out_embs, counts
 
-
-# =============================================================================
 # 4. MAIN ORCHESTRATION & PARQUET EXPORT
-# =============================================================================
 def _parse_months_arg(months_arg: Optional[str]) -> List[int]:
     if not months_arg:
         return list(range(1, 13))
@@ -319,6 +336,7 @@ def main() -> None:
     )
     args = parser.parse_args()
 
+    # Load base modeling table and keep rows from 2017 onward (matching cached satellite coverage)
     csv_path = args.study_folder / "curated_for_modeling.csv"
     if not csv_path.exists():
         raise FileNotFoundError(f"Could not find base dataset CSV: {csv_path}")
@@ -331,6 +349,7 @@ def main() -> None:
     months = _parse_months_arg(args.months)
 
     # Pre-index base CSV rows by (Year, round(Lat, 6), round(Lon, 6)) for exact 1-to-1 alignment
+    # Maps each unique station-year to a list of row indices (handles multiple observations at identical coordinates)
     row_index_by_key: Dict[Tuple[int, float, float], List[int]] = defaultdict(list)
     for row_idx, (yr, lat, lon) in enumerate(zip(df["Year"], df["Latitude"], df["Longitude"])):
         row_index_by_key[(int(yr), round(float(lat), 6), round(float(lon), 6))].append(row_idx)
@@ -346,11 +365,12 @@ def main() -> None:
             if (1, m) not in windows_needed:
                 windows_needed.append((1, m))
 
+    # Select GPU automatically when available; load checkpoint and matching normalization stats once
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     stats = NORM_STATS[args.source]
     model = load_v11_model(args.ckpt, device)
 
-    # Allocate output arrays per unique (start_m, end_m) window
+    # Allocate output arrays per unique (start_m, end_m) window (initialized to NaN for missing years/stations)
     window_arrays: Dict[Tuple[int, int], np.ndarray] = {
         w: np.full((n_rows, EMBED_DIM), np.nan, dtype=np.float32) for w in windows_needed
     }
@@ -367,11 +387,13 @@ def main() -> None:
             continue
 
         loaded_years += 1
+        # Read all arrays into memory and close the zip file handle immediately
         with np.load(npz_path) as f:
             npz_data = {k: f[k] for k in f.files}
 
         lats = npz_data["lats"]
         lons = npz_data["lons"]
+        # Resolve each cached station index back to its matching row(s) in the base CSV
         station_row_lists = [
             row_index_by_key.get((yr, round(float(la), 6), round(float(lo), 6)), [])
             for la, lo in zip(lats, lons)
@@ -391,6 +413,7 @@ def main() -> None:
                 batch_size=args.batch_size,
                 nan_if_no_s2=args.nan_if_no_s2,
             )
+            # Broadcast each station's embedding to all CSV rows sharing that (year, lat, lon)
             arr = window_arrays[w]
             for st_idx, target_rows in enumerate(station_row_lists):
                 if target_rows:
@@ -403,7 +426,7 @@ def main() -> None:
     if loaded_years == 0:
         raise FileNotFoundError(f"No raw_<YEAR>.npz files found in {args.cache_dir}")
 
-    # Coverage summary
+    # Coverage summary across all loaded years for each encoded window
     print(f"\nFinished encoding {loaded_years}/{len(years)} year(s) in {time.perf_counter() - t0:.1f}s:")
     for w in windows_needed:
         tag = f"m{w[0]:02d}" if w[0] == w[1] else f"exp{w[1]:02d}"
@@ -413,7 +436,7 @@ def main() -> None:
             f"| no_s2={c['no_s2']:4d} | no_s1={c['no_s1']:3d} | no_both={c['no_both']:3d}"
         )
 
-    # Export Parquet files matching PRESTO & OlmoEarth schema
+    # Export Parquet files matching PRESTO & OlmoEarth schema (build dict first to avoid DataFrame fragmentation)
     if args.mode in ("monthly", "both"):
         col_blocks = {}
         for m in months:
