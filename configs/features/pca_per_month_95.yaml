@@ -1,0 +1,4 @@
+name: pca_per_month_95
+use_pca: true
+pca_mode: per_month
+n_pca_components: 0.95
