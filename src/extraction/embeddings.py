@@ -621,9 +621,7 @@ def extract_olmoearth_embeddings(
     )
     return out_csv
 
-# =============================================================================
 # OlmoEarth v1.3 Sub-Annual / Monthly Raw Chip Extraction (Stage 1: GEE -> .npz)
-# =============================================================================
 
 # Exact OlmoEarth Sentinel-2 L2A band order (10m: B2,B3,B4,B8 | 20m: B5,B6,B7,B8A,B11,B12 | 60m: B1,B9).
 # Note: GEE band names omit leading zeros on single-digit bands (e.g., "B2" instead of "B02").
