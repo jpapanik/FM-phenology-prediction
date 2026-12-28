@@ -12,10 +12,12 @@ from matplotlib.patches import Rectangle
 import pandas as pd
 import re
 
+from src.evaluation.null_baseline import DEFAULT_DATA_ROOT, compute_mean_baseline
+
 # 1. CONFIG — Wired to results/<dataset>/<CV>_<SOURCE>/<model>_<feat_mode>/
 DEFAULT_RESULTS_ROOT = Path("results")
 DEFAULT_DATASET = "germany_barw_bbch51_2017-01-01_2025-12-31"
-IMAGE_EXT = "png"  # change to "jpg" if preferred
+IMAGE_EXT = "png"
 DPI = 300
 
 MODELS = [
@@ -429,9 +431,10 @@ def render_table2_image(
     cv_prefix: str,
     cv_label: str,
     metric_spec: dict,
+    mean_ref: Dict[str, object],
     out_path: Path,
 ) -> None:
-    fig, axes = plt.subplots(1, 2, figsize=(18.2, 6.2), gridspec_kw={"wspace": 0.035})
+    fig, axes = plt.subplots(1, 2, figsize=(18.2, 6.6), gridspec_kw={"wspace": 0.035})
     fig.patch.set_facecolor("white")
 
     for ax, (model_key, model_label) in zip(axes, MODELS):
@@ -440,7 +443,14 @@ def render_table2_image(
 
     fig.suptitle(
         f"{cv_label}: Best Ablation Comparison (Best of B1\u2013B5 vs. Best of M1\u2013M6) \u2014 {metric_spec['title_suffix']}",
-        fontsize=13, fontweight="bold", color=C_TEXT, y=0.96,
+        fontsize=12.5, fontweight="bold", color=C_TEXT, y=0.965,
+    )
+
+    # Mean DOY Baseline banner spanning both panels
+    fig.text(
+        0.5, 0.898, str(mean_ref["banner_text"]),
+        ha="center", va="center", fontsize=9.0, fontweight="bold", color="#1f3a60",
+        bbox=dict(boxstyle="round,pad=0.35", facecolor="#f1f5f9", edgecolor="#cbd5e1", linewidth=0.9),
     )
 
     footnote = (
@@ -453,7 +463,7 @@ def render_table2_image(
         ha="center", va="center", fontsize=8.0, style="italic", color=C_TEXT_MUTED, linespacing=1.35,
     )
 
-    fig.subplots_adjust(left=0.012, right=0.988, top=0.87, bottom=0.115)
+    fig.subplots_adjust(left=0.012, right=0.988, top=0.81, bottom=0.115)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out_path, dpi=DPI, facecolor="white")
     plt.close(fig)
@@ -532,39 +542,61 @@ def main() -> None:
         "--results-root",
         type=Path,
         default=DEFAULT_RESULTS_ROOT,
-        help="Path to results root (e.g., results or results_2023_2024) or full dataset subfolder.",
+        help="Top-level results folder (e.g., results or results_2023_2024) or direct dataset folder.",
     )
     parser.add_argument(
         "--dataset",
         type=str,
         default=DEFAULT_DATASET,
-        help="Dataset subfolder name inside --results-root (ignored if --results-root already points to it).",
+        help="Dataset subfolder name shared by --results-root and --data-root (e.g., france_bbch00_...).",
+    )
+    parser.add_argument(
+        "--data-root",
+        type=Path,
+        default=DEFAULT_DATA_ROOT,
+        help="Top-level modeling data folder containing <dataset>/curated_for_modeling.csv (default: modeling_data).",
     )
     parser.add_argument(
         "--cv-years",
         type=str,
         default=None,
-        help="Optional CV/train year label override (e.g., '2017-2022'). Auto-detected if omitted.",
+        help="Optional CV/train year range (e.g., '2017-2022'). Auto-detected if omitted.",
     )
     parser.add_argument(
         "--test-years",
         type=str,
         default=None,
-        help="Optional test year label override (e.g., '2023-2024'). Auto-detected if omitted.",
+        help="Optional test year range (e.g., '2023-2024'). Auto-detected if omitted.",
     )
     args = parser.parse_args()
 
     dataset_subdir = args.results_root / args.dataset
-    resolved_root = dataset_subdir if dataset_subdir.is_dir() else args.results_root
+    if dataset_subdir.is_dir():
+        resolved_root = dataset_subdir
 
+    dataset_name = resolved_root.name
     cv_label = build_cv_label(resolved_root, args.cv, args.cv_years, args.test_years)
     tag = args.cv.lower()
     cv_out_dir = resolved_root / "comparison_tables" / "table2_best_ablation" / tag
     cv_out_dir.mkdir(parents=True, exist_ok=True)
 
+    print(f"Reading results : {resolved_root}")
+    print(f"Reading dataset : {args.data_root / dataset_name}")
+    print(f"Writing tables  : {cv_out_dir}")
+
+    # Compute Mean DOY Baseline once (wrap string overrides in lists for parse_year_tokens)
+    mean_ref = compute_mean_baseline(
+        cv_prefix=args.cv,
+        resolved_results_root=resolved_root,
+        dataset_name=dataset_name,
+        data_root=args.data_root,
+        cv_years_override=[args.cv_years] if args.cv_years else None,
+        test_years_override=[args.test_years] if args.test_years else None,
+    )
+
     for metric_spec in METRIC_SPECS:
         out_file = cv_out_dir / f"table2_{tag}_{metric_spec['key']}.{IMAGE_EXT}"
-        render_table2_image(resolved_root, args.cv, cv_label, metric_spec, out_file)
+        render_table2_image(resolved_root, args.cv, cv_label, metric_spec, mean_ref, out_file)
 
 
 if __name__ == "__main__":

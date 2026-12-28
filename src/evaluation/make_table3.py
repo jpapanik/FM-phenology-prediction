@@ -12,10 +12,14 @@ from matplotlib.patches import Rectangle
 import pandas as pd
 import re
 
+from src.evaluation.null_baseline import DEFAULT_DATA_ROOT, compute_mean_baseline
+
 # 1. CONFIG
-RESULTS_ROOT = Path("results/germany_barw_bbch51_2017-01-01_2025-12-31")
+DEFAULT_RESULTS_ROOT = Path("results")
+DEFAULT_DATASET = "germany_barw_bbch51_2017-01-01_2025-12-31"
+RESULTS_ROOT = DEFAULT_RESULTS_ROOT / DEFAULT_DATASET
 OUT_DIR = RESULTS_ROOT / "comparison_tables" / "table3_modality_ablation"
-IMAGE_EXT = "png"  # change to "jpg" if preferred
+IMAGE_EXT = "png" 
 DPI = 300
 
 MODELS = [
@@ -314,9 +318,16 @@ def draw_panel_table(
         ))
 
 
-def render_table3_image(cv_prefix: str, cv_label: str, feat_mode: str, metric_spec: dict, out_path: Path) -> None:
+def render_table3_image(
+    cv_prefix: str,
+    cv_label: str,
+    feat_mode: str,
+    metric_spec: dict,
+    mean_ref: Dict[str, object],
+    out_path: Path,
+) -> None:
     meta = MODE_META[feat_mode]
-    fig, axes = plt.subplots(1, 2, figsize=(18.5, 5.4), gridspec_kw={"wspace": 0.04})
+    fig, axes = plt.subplots(1, 2, figsize=(18.5, 6.0), gridspec_kw={"wspace": 0.04})
     fig.patch.set_facecolor("white")
 
     for ax, (model_key, model_label) in zip(axes, MODELS):
@@ -324,22 +335,33 @@ def render_table3_image(cv_prefix: str, cv_label: str, feat_mode: str, metric_sp
         draw_panel_table(ax, model_label, feat_mode, panel_data, metric_spec)
 
     fig.suptitle(
-        f"{cv_label}: Modality Fusion Ablation ({meta['title_tag']}) — {metric_spec['title_suffix']}",
-        fontsize=13, fontweight="bold", color=C_TEXT, y=0.96,
+        f"{cv_label}: Modality Fusion Ablation ({meta['title_tag']}) \u2014 {metric_spec['title_suffix']}",
+        fontsize=13, fontweight="bold", color=C_TEXT, y=0.965,
+    )
+
+    # Option A: Shared Null (Mean DOY) Baseline banner spanning both panels
+    fig.text(
+        0.5, 0.895, str(mean_ref["banner_text"]),
+        ha="center", va="center", fontsize=9.0, fontweight="bold", color="#1f3a60",
+        bbox=dict(boxstyle="round,pad=0.35", facecolor="#f1f5f9", edgecolor="#cbd5e1", linewidth=0.9),
     )
 
     footnote = (
         f"Top row shows standalone {meta['base_word']} Baselines (B1: Spatial, B2: GDD, B3: AGDD, B4: NDVI, B5: All). "
-        "Fusion cells (M2–M6) show Metric (Δ vs. matched Baseline B1–B5); M1 shows standalone FM performance.\n"
+        "Fusion cells (M2\u2013M6) show Metric (\u0394 vs. matched Baseline B1\u2013B5); M1 shows standalone FM performance.\n"
         "Green = FM improves over matched Baseline; Red = worsens; bold border = best FM cell per model panel."
     )
-    fig.text(0.5, 0.035, footnote, ha="center", va="center", fontsize=8.0, style="italic", color=C_TEXT_MUTED, linespacing=1.35)
+    fig.text(
+        0.5, 0.035, footnote,
+        ha="center", va="center", fontsize=8.0, style="italic", color=C_TEXT_MUTED, linespacing=1.35,
+    )
 
-    fig.subplots_adjust(left=0.015, right=0.985, top=0.83, bottom=0.12)
+    fig.subplots_adjust(left=0.015, right=0.985, top=0.80, bottom=0.12)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out_path, dpi=DPI, facecolor="white")
     plt.close(fig)
     print(f"Saved: {out_path}")
+
 
 # Get years sorted & as strings
 def _format_year_range(years: List[int]) -> str:
@@ -403,6 +425,7 @@ def build_cv_label(
 
 def main() -> None:
     global RESULTS_ROOT, OUT_DIR
+
     parser = argparse.ArgumentParser(description="Render Table 3 styled Modality Fusion Ablation images.")
     parser.add_argument(
         "--cv",
@@ -419,44 +442,67 @@ def main() -> None:
     parser.add_argument(
         "--results-root",
         type=Path,
-        default=RESULTS_ROOT,
-        help="Path to results root (e.g., results_2023_2024) or dataset subfolder.",
+        default=DEFAULT_RESULTS_ROOT,
+        help="Top-level results folder (e.g., results or results_2023_2024) or direct dataset folder.",
     )
     parser.add_argument(
         "--dataset",
         type=str,
-        default="germany_barw_bbch51_2017-01-01_2025-12-31",
-        help="Dataset subfolder name inside --results-root.",
+        default=DEFAULT_DATASET,
+        help="Dataset subfolder name shared by --results-root and --data-root (e.g., france_bbch00_...).",
+    )
+    parser.add_argument(
+        "--data-root",
+        type=Path,
+        default=DEFAULT_DATA_ROOT,
+        help="Top-level modeling data folder containing <dataset>/curated_for_modeling.csv (default: modeling_data).",
     )
     parser.add_argument(
         "--cv-years",
         type=str,
         default=None,
-        help="Optional CV/train year label override (e.g., '2017-2022'). Auto-detected if omitted.",
+        help="Optional CV/train year range (e.g., '2017-2022'). Auto-detected if omitted.",
     )
     parser.add_argument(
         "--test-years",
         type=str,
         default=None,
-        help="Optional test year label override (e.g., '2023-2024'). Auto-detected if omitted.",
+        help="Optional test year range (e.g., '2023-2024'). Auto-detected if omitted.",
     )
     args = parser.parse_args()
-        
+
     dataset_subdir = args.results_root / args.dataset
-    RESULTS_ROOT = dataset_subdir if dataset_subdir.is_dir() else args.results_root
+    if dataset_subdir.is_dir():
+        RESULTS_ROOT = dataset_subdir
+
+    dataset_name = RESULTS_ROOT.name
     OUT_DIR = RESULTS_ROOT / "comparison_tables" / "table3_modality_ablation"
 
     cv_label = build_cv_label(RESULTS_ROOT, args.cv, args.cv_years, args.test_years)
-    tag = args.cv.lower()   
+    tag = args.cv.lower()
     modes_to_run = list(MODE_META.keys()) if args.mode == "all" else [args.mode]
 
     cv_out_dir = OUT_DIR / tag
     cv_out_dir.mkdir(parents=True, exist_ok=True)
 
+    print(f"Reading results : {RESULTS_ROOT}")
+    print(f"Reading dataset : {args.data_root / dataset_name}")
+    print(f"Writing tables  : {cv_out_dir}")
+
+    # Compute Mean DOY Baseline once (wrap string overrides in lists for parse_year_tokens)
+    mean_ref = compute_mean_baseline(
+        cv_prefix=args.cv,
+        resolved_results_root=RESULTS_ROOT,
+        dataset_name=dataset_name,
+        data_root=args.data_root,
+        cv_years_override=[args.cv_years] if args.cv_years else None,
+        test_years_override=[args.test_years] if args.test_years else None,
+    )
+
     for feat_mode in modes_to_run:
         for metric_spec in METRIC_SPECS:
             out_file = cv_out_dir / f"table3_{tag}_{feat_mode}_{metric_spec['key']}.{IMAGE_EXT}"
-            render_table3_image(args.cv, cv_label, feat_mode, metric_spec, out_file)
+            render_table3_image(args.cv, cv_label, feat_mode, metric_spec, mean_ref, out_file)
 
 
 if __name__ == "__main__":
